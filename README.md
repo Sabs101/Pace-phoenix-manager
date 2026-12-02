@@ -18,8 +18,8 @@ by **Akash**.
 | Sweep (beta continuation) | Steps sideslip from a converged sim, warm-starting each step |
 | RBV Staged AoA (Akash's landing scripts) | Meshes once, then ramps alpha through stages (default 10° → 15° → 20°, Linear → QCR) in one solution; resumes from STAR autosaves after preemption |
 
-The other tabs: **Execution & Queue** (submit, `squeue`, cancel), **File Manager** (browse and
-tidy scratch), **Log Diagnostics** (live log, residual plot, common-error matcher) and
+The other tabs: **Execution & Queue** (submit, `squeue`, cancel), **File Manager** (browse scratch,
+upload files from your computer, delete files), **Log Diagnostics** (live log, residual plot, common-error matcher) and
 **Results Viewer** (collects `reports.out` / `params.out` across cases).
 
 ## Setup (once)
@@ -56,15 +56,19 @@ never saved.
 
 ## Running an RBV case
 
-1. Upload the unmeshed template sim (e.g. `RBV_Base_Case_Updated.sim`) to the top level of your
-   scratch folder with Globus or `scp`:
+1. Upload your sim to the top level of your scratch folder. The easiest way is in the app:
+   **File Manager → Refresh directory → Upload files to scratch**, drag in the `.sim`, and click
+   **Upload**. That takes files up to 2 GB. For bigger meshed sims, `scp` from a PowerShell window
+   on your computer is faster:
    ```
-   scp RBV_Base_Case_Updated.sim <username>@login-phoenix.pace.gatech.edu:~/scratch/
+   scp MySim.sim <username>@login-phoenix.pace.gatech.edu:<scratch path shown in the sidebar>/
    ```
-   (If your PACE home folder is missing, use the full scratch path the app shows instead of `~/scratch`.)
+   File names should have no spaces.
 2. **Script Generator:** choose **RBV Staged AoA**, enter the sim name, and edit the stage table
-   (alpha, iterations, QCR) and the CSV rows if needed. Untick "Test run" and set the array range
-   to run more than case 0.
+   (alpha, iterations, QCR) and the CSV rows if needed. Keep "Test run: case 0 only" ticked for
+   the first run; later, untick it and set the array range to cover the CSV rows.
+   In the sidebar, Akash's settings are a good start: 1 node, 24 tasks, walltime `7:00:00`,
+   memory `7500` MiB per CPU (24 × 12000 asks for more memory than a standard node has).
 3. **Execution & Queue:** click **Prepare Files and Submit RBV Job**. The app uploads Akash's
    macros, the CSV and the job script into the results folder, creates the case folders and runs
    `sbatch`.
@@ -72,7 +76,7 @@ never saved.
    autosave and finished cases are skipped. Tick "Start the selected cases from scratch" only to
    throw that progress away.
 
-The sim needs STAR's Auto Save switched on (every 50 iterations, keep 2 files) for resuming to work.
+The sim needs: a global parameter named `alpha`, the SST K-Omega turbulence model, parameters matching the CSV column names, and STAR's Auto Save switched on (every 50 iterations, keep 2 files) for resuming to work.
 
 ## Files
 

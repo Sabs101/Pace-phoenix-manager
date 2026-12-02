@@ -28,7 +28,8 @@ if __name__ == "__main__" and "--pace-launch" in sys.argv:
             with open(root / "pace_launcher.log", "w") as log:
                 proc = subprocess.Popen([sys.executable, "-m", "streamlit", "run", str(root / "app.py"),
                                          "--server.port", str(port), "--server.address", "127.0.0.1",
-                                         "--server.headless", "true", "--browser.gatherUsageStats", "false"],
+                                         "--server.headless", "true", "--browser.gatherUsageStats", "false",
+                                         "--server.maxUploadSize", "2048"],
                                         cwd=root, stdout=log, stderr=subprocess.STDOUT)
                 import time
                 for _ in range(120):          # open the browser once the server answers (max ~60 s)
@@ -2857,6 +2858,56 @@ with tab3:
 
                 ev = fm_component(items=fm_items, path=folder, key="fm_comp", default=None)
                 st.caption("Double-click a folder to open it. Right-click a file or folder for Copy name / Delete.")
+
+                # ---- upload from this computer into the folder shown above ----
+                with st.expander(f"Upload files to scratch/{folder}" if folder else "Upload files to scratch", expanded=False):
+                    st.caption(f"Up to {st.get_option('server.maxUploadSize')} MB per file. For multi-GB meshed sims, "
+                               "scp or Globus is faster and more reliable. File names should have no spaces.")
+                    up_key = f"fm_upload_{st.session_state.get('fm_upload_round', 0)}"
+                    uploads = st.file_uploader("Files", accept_multiple_files=True, key=up_key,
+                                               label_visibility="collapsed")
+                    overwrite = st.checkbox("Overwrite files that already exist", value=False, key="fm_up_overwrite")
+                    if uploads and st.button(f"Upload {len(uploads)} file(s)", key="fm_up_go"):
+                        existing = {a.filename for a in attr_list}
+                        clash = [u.name for u in uploads if u.name in existing]
+                        if clash and not overwrite:
+                            st.error("Already in this folder: " + ", ".join(clash) +
+                                     ". Tick 'Overwrite' or rename the file first.")
+                        else:
+                            bar = st.progress(0.0, text="Starting upload...")
+                            sftp = get_ssh_connection().open_sftp()
+                            sftp.get_channel().settimeout(120)
+                            done = []
+                            try:
+                                for n, u in enumerate(uploads):
+                                    name = os.path.basename(u.name)
+                                    final = f"{remote_dir}/{name}"
+                                    part = final + ".uploading"
+                                    size = u.size or 0
+                                    def progress(sent, total, n=n, name=name):
+                                        frac = (n + (sent / total if total else 1)) / len(uploads)
+                                        bar.progress(min(frac, 1.0),
+                                                     text=f"{name}: {sent / 1e6:,.1f} / {total / 1e6:,.1f} MB")
+                                    u.seek(0)
+                                    # write to a temporary name, then rename: a failed upload never
+                                    # leaves a half-written file under the real name
+                                    sftp.putfo(u, part, file_size=size, callback=progress, confirm=True)
+                                    sftp.posix_rename(part, final)
+                                    done.append(f"{name} ({size / 1e6:,.1f} MB)")
+                            except Exception as exc:
+                                try:
+                                    sftp.remove(part)
+                                except Exception:
+                                    pass
+                                st.error(f"Upload failed for {name}: {exc}")
+                            finally:
+                                sftp.close()
+                            if done:
+                                st.session_state.fm_msg = "Uploaded " + ", ".join(done) + f" to scratch/{folder}".rstrip("/") + "."
+                                st.session_state.fm_upload_round = st.session_state.get("fm_upload_round", 0) + 1
+                                st.session_state.pop("directory_cache", None)
+                                st.session_state.pop("fm_render_snapshot", None)
+                                rerun_local()
 
                 if ev and ev.get("id") != st.session_state.fm_last:
                     st.session_state.fm_last = ev["id"]
