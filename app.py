@@ -2235,8 +2235,9 @@ with tab1:
         if is_rbv_mode:
             st.markdown("##### RBV staged angle-of-attack run")
             st.caption("Akash's scripts: mesh once, then step alpha through the stages below in one continuous "
-                       "solution (no reset between stages). Resumes from STAR's own autosaves if embers "
-                       "preempts the job, so just resubmit. The 'alpha' column of the CSV is overwritten by the stages.")
+                       "solution (no reset between stages). If embers preempts a case (usually after ~2 h) or it hits the "
+                       "walltime, it resubmits itself (up to 10 times) and continues from STAR's newest autosave. "
+                       "Cancelling with Terminate Job stops it for good. The 'alpha' column of the CSV is overwritten by the stages.")
             _default = [{"alpha (deg)": a, "iterations": i, "QCR": q} for a, i, q in rbv_default_stages()]
             _edited = st.data_editor(pd.DataFrame(_default), num_rows="dynamic", key="rbv_stage_editor",
                                      hide_index=True,
@@ -2333,8 +2334,12 @@ with tab1:
                     "- One array task per case (row of the CSV), each in `<results>/case_N/`.\n"
                     "- `mainScript.java`: set parameters from the CSV, preflight `run.java`, mesh, staged run, "
                     "save `caseN_solved.sim`, export `reports.out` / `params.out`, save every plot as a PNG.\n"
-                    "- **Resume:** STAR's Auto Save (set inside the sim) writes `caseN_1@<iter>.sim`. Resubmitting "
+                    "- **Resume:** STAR's Auto Save (set inside the sim) writes `caseN_1@<iter>.sim`. A resubmitted job "
                     "loads the newest one and carries on at the right stage and iteration.\n"
+                    "- **Auto-resubmit:** when embers preempts a case or it hits the walltime, the job submits itself "
+                    "again (up to 10 times per case; count in `case_N/resubmit_count`). Cancels made with the app's "
+                    "Terminate buttons are never resubmitted. From a terminal, `touch <scratch>/.pace_stop_<jobid>` "
+                    "before `scancel` does the same.\n"
                     "- A case with `case_finished.flag` is skipped; tick 'Start from scratch' to rerun it.\n"
                     "- STAR's settings go to `<results>/.starhome`, so it works even if your PACE home folder is missing."
                 )
@@ -2529,7 +2534,7 @@ with tab2:
                              "for i in " + " ".join(str(c) for c in cases) + "; do "
                              "mkdir -p case_$i; "
                              + ("rm -f case_$i/*@*.sim case_$i/*@*.sim.incomplete case_$i/resume.flag "
-                                "case_$i/case_finished.flag; " if force_copy else "") +
+                                "case_$i/case_finished.flag case_$i/resubmit_count; " if force_copy else "") +
                              "if [ " + fresh + " = 1 ] || [ ! -s case_$i/case$i.sim ]; then cp "
                              + q(SCRATCH + "/" + base_sim) + " case_$i/case$i.sim; fi; "
                              'sed -n "1p;$((i+2))p" userParamsSweep.csv > case_$i/userParams.csv; '
@@ -2785,7 +2790,9 @@ with tab2:
             else:
                 try:
                     ssh = get_ssh_connection()
-                    _, err_out = run_cmd(ssh, f"scancel {cancel_job_id}")
+                    # the stop file tells auto-resubmitting jobs (RBV mode) not to come back
+                    _, err_out = run_cmd(ssh, "touch " + shlex.quote(f"{SCRATCH}/.pace_stop_{cancel_job_id.strip()}")
+                                         + " && scancel " + cancel_job_id.strip())
                     if err_out.strip():
                         st.error(f"Cancellation error: {err_out}")
                     else:
@@ -2804,7 +2811,7 @@ with tab2:
             else:
                 try:
                     ssh = get_ssh_connection()
-                    _, err_out = run_cmd(ssh, f"scancel -u {username}")
+                    _, err_out = run_cmd(ssh, "touch " + shlex.quote(f"{SCRATCH}/.pace_stop_all") + " && scancel -u " + shlex.quote(username))
                     if err_out.strip():
                         st.error(f"Error terminating jobs: {err_out}")
                     else:
@@ -3234,11 +3241,20 @@ else:
                 if aggregated_data is None:
                     st.warning(f"No '{RESULTS_DIR}' directory found in scratch yet.")
                 else:
-                    if aggregated_data:
+                    with_data = [r for r in aggregated_data if len(r) > 1]
+                    if aggregated_data and not with_data:
+                        st.info(f"Found {len(aggregated_data)} case folder(s) in {RESULTS_DIR}, but none has "
+                                "reports.out or params.out yet. Those are written when a case finishes, so the "
+                                "job is still queued or running, or it stopped early: check Execution & Queue "
+                                "and Log Diagnostics.")
+                    elif aggregated_data:
+                        if len(with_data) < len(aggregated_data):
+                            st.caption(f"{len(aggregated_data) - len(with_data)} case folder(s) have no results yet "
+                                       "and show as empty rows.")
                         df_res = pd.DataFrame(aggregated_data)
                         if "Case" in df_res.columns:
                             df_res = df_res.sort_values(by="Case").reset_index(drop=True)
-                        st.success(f"Successfully aggregated data from {len(aggregated_data)} case(s) "
+                        st.success(f"Results from {len(with_data)} of {len(aggregated_data)} case(s) "
                                    f"in {RESULTS_DIR}.")
                         st.dataframe(df_res, use_container_width=True)
 

@@ -44,6 +44,41 @@ SIMFILE=${SLURM_SUBMIT_DIR}/Results/case_${SLURM_ARRAY_TASK_ID}/case${SLURM_ARRA
 # files exist, load the one with the highest iteration number instead of the template and
 # tell mainScript.java (via resume.flag) to skip the parameter update, preflight and mesh.
 CASEDIR=$(pwd)
+
+# -------------Automatic resubmission--------------- #
+# embers preempts jobs (on Phoenix usually after about 2 h). When this job is stopped by
+# preemption or the time limit, the TERM trap further down resubmits this case, and the new job
+# continues from the newest autosave. A cancel made with the PACE app's Terminate buttons writes
+# a stop file first, so a job cancelled on purpose is never resubmitted.
+# To stop a case for good from a terminal:  touch <scratch>/.pace_stop_<jobid>   then  scancel <jobid>
+MAX_RESUBMITS=10
+resubmit_case() {
+  if [ -f "$CASEDIR/case_finished.flag" ]; then return; fi
+  for d in "${SLURM_SUBMIT_DIR}" "$(dirname "${SLURM_SUBMIT_DIR}")"; do
+    for id in "${SLURM_JOB_ID}" "${SLURM_ARRAY_JOB_ID}" "${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}"; do
+      if [ -n "$id" ] && [ -e "$d/.pace_stop_$id" ]; then
+        echo "AUTO-RESUBMIT: skipped (found .pace_stop_$id: the job was cancelled on purpose)"; return
+      fi
+    done
+    if [ -n "$(find "$d" -maxdepth 1 -name .pace_stop_all -mmin -15 2>/dev/null)" ]; then
+      echo "AUTO-RESUBMIT: skipped (all jobs were cancelled on purpose in the last 15 min)"; return
+    fi
+  done
+  local n out script
+  n=$(cat "$CASEDIR/resubmit_count" 2>/dev/null || echo 0)
+  if [ "$n" -ge "$MAX_RESUBMITS" ]; then
+    echo "AUTO-RESUBMIT: skipped (already resubmitted $n times; submit again by hand to keep going)"; return
+  fi
+  script=$(scontrol show job "${SLURM_JOB_ID}" 2>/dev/null | sed -n 's/.*Command=\([^ ]*\).*/\1/p' | head -n 1)
+  if [ ! -f "$script" ]; then script=${SLURM_SUBMIT_DIR}/rbv_run.sbatch; fi
+  if [ ! -f "$script" ]; then echo "AUTO-RESUBMIT: skipped (job script not found)"; return; fi
+  if out=$(cd "${SLURM_SUBMIT_DIR}" && sbatch --array="${SLURM_ARRAY_TASK_ID}" "$script" 2>&1); then
+    echo $((n + 1)) > "$CASEDIR/resubmit_count"
+    echo "AUTO-RESUBMIT $((n + 1))/${MAX_RESUBMITS}: $out (it continues from the newest autosave)"
+  else
+    echo "AUTO-RESUBMIT failed: $out"
+  fi
+}
 if [ -f case_finished.flag ]; then
   echo "This case already finished (case_finished.flag exists); nothing to do."
   echo "To run it again, delete case_finished.flag, resume.flag and the *@*.sim autosave files in $CASEDIR"
@@ -126,7 +161,7 @@ LOG=starccm_${SLURM_JOB_ID}_r${SLURM_RESTART_COUNT:-0}.log   # one log per (re)s
 # SLURM sends SIGTERM when the time limit is hit or the job is cancelled. Run STAR in the
 # background and wait, so this script can say so in the .out file when that happens.
 STAR_PID=""
-trap 'echo; echo "RESULT: FAILED - job received SIGTERM (time limit reached, preempted, or cancelled) after ${SECONDS}s"; echo "Latest autosaves:"; ls -lt *@*.sim 2>/dev/null | head -n 2 || true; echo "Resubmit to continue from the newest one (a requeued job does this by itself)."; echo "--- last 30 lines of the log ---"; tail -n 30 "$LOG"; [ -n "$STAR_PID" ] && kill $STAR_PID 2>/dev/null; exit 143' TERM
+trap 'echo; echo "RESULT: FAILED - job received SIGTERM (time limit reached, preempted, or cancelled) after ${SECONDS}s"; echo "Latest autosaves:"; ls -lt *@*.sim 2>/dev/null | head -n 2 || true; echo "--- last 30 lines of the log ---"; tail -n 30 "$LOG"; resubmit_case; [ -n "$STAR_PID" ] && kill $STAR_PID 2>/dev/null; exit 143' TERM
 
 starccm+ -licpath 27100@ugslic2.ecs.gatech.edu -machinefile ${MACHINEFILE} -np ${SLURM_NTASKS} -batch $MACROFILE $SIMFILE > $LOG 2>&1 &
 STAR_PID=$!

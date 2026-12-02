@@ -72,9 +72,13 @@ never saved.
 3. **Execution & Queue:** click **Prepare Files and Submit RBV Job**. The app uploads Akash's
    macros, the CSV and the job script into the results folder, creates the case folders and runs
    `sbatch`.
-4. **If embers preempts a job, submit again.** Unfinished cases continue from their newest
-   autosave and finished cases are skipped. Tick "Start the selected cases from scratch" only to
-   throw that progress away.
+4. **Preemption is handled for you.** embers usually stops jobs after about 2 h. When that happens,
+   or a job hits its walltime, the case resubmits itself (up to 10 times; the count is in
+   `case_N/resubmit_count`) and continues from its newest autosave. Finished cases are skipped.
+   Tick "Start the selected cases from scratch" only to throw that progress away.
+5. **To stop a case for good,** use **Terminate Job** (or **Terminate ALL**) in the app: it leaves a
+   stop file so the job doesn't come back. From a terminal, run
+   `touch <scratch path>/.pace_stop_<jobid>` before `scancel <jobid>`.
 
 The sim needs: a global parameter named `alpha`, the SST K-Omega turbulence model, parameters matching the CSV column names, and STAR's Auto Save switched on (every 50 iterations, keep 2 files) for resuming to work.
 
