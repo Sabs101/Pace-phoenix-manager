@@ -649,6 +649,7 @@ public class BetaContinuation extends StarMacro {
   private static final boolean  SAVE_EACH    = @@SAVE_EACH@@;
   private static final String   PREFIX       = "@@PREFIX@@";
   private static final String[] MONITORS     = { @@MONITORS@@ };
+  private static final boolean FIXED = @@FIXED@@;
   private static final String[] PLOTS        = { @@PLOTS@@ };
   private static final int      IMG_W        = @@W@@;
   private static final int      IMG_H        = @@H@@;
@@ -670,6 +671,17 @@ public class BetaContinuation extends StarMacro {
     for (Report r : allReports) {
       sim.println("    " + r.getPresentationName());
     }
+    if (MONITORS.length == 0) {
+      for (Monitor m : sim.getMonitorManager().getObjects()) {
+        if (m instanceof ReportMonitor) {
+          Report r = ((ReportMonitor)m).getReport();
+          if (r != null && !names.contains(r.getPresentationName())) {
+            mons.add(r); names.add(r.getPresentationName());
+            sim.println("BetaContinuation: auto-monitoring " + r.getPresentationName());
+          }
+        }
+      }
+    }
     for (String n : MONITORS) {
       Report match = null;
       for (Report r : allReports) {
@@ -683,8 +695,8 @@ public class BetaContinuation extends StarMacro {
         throw new RuntimeException("BetaContinuation: WARNING no report named " + n);
       }
     }
-    if (mons.isEmpty()) {
-      throw new RuntimeException("BetaContinuation: none of the convergence reports exist. See the report list above.");
+    if (!FIXED && mons.isEmpty()) {
+      throw new RuntimeException("BetaContinuation: no report monitors found. Create report monitors or select Fixed iterations.");
     }
 
     // value in the parameter display units (degrees), not the raw radians
@@ -712,8 +724,9 @@ public class BetaContinuation extends StarMacro {
       boolean converged = false, diverged = false;
 
       while (used < MAX_ITERS) {
-        sim.getSimulationIterator().step(CHUNK);
-        used += CHUNK;
+        int batch = Math.min(CHUNK, MAX_ITERS-used);
+        sim.getSimulationIterator().step(batch);
+        used += batch;
         double[] v = values(mons);
         boolean bad = false;
         for (double x : v) {
@@ -721,19 +734,20 @@ public class BetaContinuation extends StarMacro {
         }
         if (bad) { diverged = true; break; }
         hist.add(v);
-        if (used >= MIN_ITERS && hist.size() >= WINDOW && settled(hist, mons.size())) {
+        if (!FIXED && used >= MIN_ITERS && hist.size() >= WINDOW && settled(hist, mons.size())) {
           converged = true;
           break;
         }
       }
 
-      String status = diverged ? "diverged" : (converged ? "converged" : "not_converged");
+      if (FIXED && !diverged && used >= MAX_ITERS) converged = true;
+      String status = diverged ? "diverged" : (FIXED ? "fixed_iterations" : (converged ? "converged" : "not_converged"));
       writeRow(csv, names, target, status, used, values(mons));
       sim.println("BetaContinuation: beta " + target + " -> " + status + " after " + used + " iterations");
 
       if (diverged) {
         sim.println("BetaContinuation: DIVERGED. Stopping; last good checkpoint is untouched.");
-        break;
+        throw new RuntimeException("Sweep diverged");
       }
 
       String tag = String.format(Locale.US, "beta_%.2f", target);
@@ -748,7 +762,7 @@ public class BetaContinuation extends StarMacro {
         }
       } else if (STOP_ON_FAIL) {
         sim.println("BetaContinuation: not converged within " + MAX_ITERS + " iterations. Stopping.");
-        break;
+        throw new RuntimeException("Sweep did not converge");
       }
     }
     sim.println("BetaContinuation: finished.");
@@ -868,6 +882,7 @@ BETA_SBATCH_TEMPLATE = r"""#!/bin/bash
 #SBATCH --time=@@WALLTIME@@
 #SBATCH --qos=@@QOS@@
 #SBATCH --requeue
+#SBATCH --signal=B:USR1@120
 #SBATCH --mail-type=BEGIN,END,FAIL
 #SBATCH --mail-user=@@EMAIL@@
 
@@ -879,10 +894,35 @@ MACROFILE=${ROOT}/BetaContinuation.java
 
 echo "Running on host $(hostname)"
 echo "Nodes: ${SLURM_JOB_NODELIST}"
-mkdir -p "${CASEDIR}"
+mkdir -p "${CASEDIR}" || exit 1
+RC=${SLURM_RESTART_COUNT:-0}
+MAX_RESTARTS=10
+TASK_ID=${SLURM_JOB_ID}
+if [ -n "${SLURM_ARRAY_JOB_ID:-}" ]; then
+  TASK_ID=${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}
+fi
+RUN_MARKER="$(dirname "${MACROFILE}")/submitted.flag"
+stopped() {
+  [ -e "${ROOT}/.pace_stop_${TASK_ID}" ] ||
+  [ -e "${ROOT}/.pace_stop_${SLURM_JOB_ID}" ] ||
+  { [ -n "${SLURM_ARRAY_JOB_ID:-}" ] && [ -e "${ROOT}/.pace_stop_${SLURM_ARRAY_JOB_ID}" ]; } ||
+  { [ -e "${ROOT}/.pace_stop_all" ] && [ "${ROOT}/.pace_stop_all" -nt "${RUN_MARKER}" ]; }
+}
+request_requeue() {
+  trap '' USR1 TERM
+  if stopped; then echo "Cancellation requested; not requeuing"; exit 1; fi
+  if [ "${RC}" -ge "${MAX_RESTARTS}" ]; then echo "Restart limit reached"; exit 1; fi
+  echo "Requesting SLURM requeue of ${TASK_ID} from last checkpoint"
+  if scontrol requeue "${TASK_ID}"; then exit 0; fi
+  echo "ERROR: SLURM rejected requeue"; exit 1
+}
+if stopped; then exit 1; fi
+if [ "${RC}" -gt "${MAX_RESTARTS}" ]; then exit 1; fi
+if [ "${RC}" -gt 0 ] && [ -f "${CASEDIR}/sweep_finished.flag" ]; then exit 0; fi
+trap request_requeue USR1 TERM
 
 # Resume from the checkpoint if one exists, otherwise start from the converged base sim
-if [ -s "${CASEDIR}/${SIMFILE}" ] && [ "@@FORCE@@" != "1" ]; then
+if [ -s "${CASEDIR}/${SIMFILE}" ] && { [ "@@FORCE@@" != "1" ] || [ "${RC}" -gt 0 ]; }; then
   echo "RESUMING from existing checkpoint ${CASEDIR}/${SIMFILE}"
 else
   if [ ! -s "${BASESIMSRC}" ]; then
@@ -893,7 +933,8 @@ else
     echo "CRITICAL ERROR: base sim is only ${BASE_BYTES} bytes - it has no mesh/solution. Aborting."; exit 1
   fi
   echo "Copying base simulation -> ${CASEDIR}/${SIMFILE}"
-  cp "${BASESIMSRC}" "${CASEDIR}/${SIMFILE}" || { echo "Could not copy base sim"; exit 1; }
+  rm -f "${CASEDIR}/sweep_finished.flag"
+  cp "${BASESIMSRC}" "${CASEDIR}/${SIMFILE}.copying" && mv -f "${CASEDIR}/${SIMFILE}.copying" "${CASEDIR}/${SIMFILE}" || { echo "Could not copy base sim"; exit 1; }
 fi
 
 module load @@MODULE@@
@@ -906,7 +947,6 @@ echo "Working directory: $(pwd)"
 # that was running. Each retry reloads the checkpoint and carries on from the last converged beta.
 EXPECT_NP=$(( @@NODES@@ * @@NTASKS@@ ))
 MAX_TRIES=3
-RC=${SLURM_RESTART_COUNT:-0}
 TRY=1
 FINISHED=0
 CRASHED=0
@@ -928,11 +968,14 @@ while [ "${TRY}" -le "${MAX_TRIES}" ]; do
   rm -f "${CASEDIR}/@@PREFIX@@_beta_tmp.sim"
 
   LOG=starccm_${SLURM_JOB_ID}_r${RC}_try${TRY}.log
-  starccm+ -licpath 27100@ugslic2.ecs.gatech.edu -machinefile ${MACHINEFILE} -np ${NP} -batch ${MACROFILE} ${CASEDIR}/${SIMFILE} > ${LOG} 2>&1
+  starccm+ -licpath 27100@ugslic2.ecs.gatech.edu -machinefile ${MACHINEFILE} -np ${NP} -batch ${MACROFILE} ${CASEDIR}/${SIMFILE} > "${LOG}" 2>&1 &
+  SOLVER_PID=$!
+  wait "${SOLVER_PID}"
   rm -f ${MACHINEFILE}
 
   if grep -q "BetaContinuation: finished\|BetaContinuation: nothing to do" ${LOG}; then
     FINISHED=1
+    touch sweep_finished.flag
     break
   fi
 
@@ -948,10 +991,11 @@ while [ "${TRY}" -le "${MAX_TRIES}" ]; do
   fi
 done
 
-if [ "${FINISHED}" -ne 1 ] && [ "${CRASHED}" -eq 1 ] && [ "${RC}" -lt 2 ]; then
+if [ "${FINISHED}" -ne 1 ] && [ "${CRASHED}" -eq 1 ]; then
   echo "Giving this allocation up and asking SLURM for a fresh set of nodes (requeue)."
-  scontrol requeue ${SLURM_JOB_ID}
+  request_requeue
 fi
+[ "${FINISHED}" -eq 1 ]
 """
 
 # =====================================================================
@@ -1199,7 +1243,7 @@ def build_save_plots(names, width, height):
 
 
 def build_beta_continuation(param, beta_end, d_beta, monitors, chunk, window, min_iters, max_iters,
-                            rel_tol, abs_tol, stop_on_fail, save_ckpt, save_each, plots, w, h, prefix):
+                            rel_tol, abs_tol, stop_on_fail, save_ckpt, save_each, plots, w, h, prefix, outer=None, fixed=False):
     q = lambda names: ", ".join(f'"{java_str(n)}"' for n in names)
     jb = lambda b: "true" if b else "false"
     vals = {
@@ -1207,12 +1251,58 @@ def build_beta_continuation(param, beta_end, d_beta, monitors, chunk, window, mi
         "CHUNK": int(chunk), "WINDOW": int(window), "MIN_ITERS": int(min_iters), "MAX_ITERS": int(max_iters),
         "REL_TOL": repr(float(rel_tol)), "ABS_TOL": repr(float(abs_tol)),
         "STOP_ON_FAIL": jb(stop_on_fail), "SAVE_CKPT": jb(save_ckpt), "SAVE_EACH": jb(save_each),
-        "PREFIX": java_str(prefix), "MONITORS": q(monitors), "PLOTS": q(plots),
+        "PREFIX": java_str(prefix), "FIXED": jb(fixed), "MONITORS": q(monitors), "PLOTS": q(plots),
         "W": int(w), "H": int(h),
     }
     out = BETA_CONT_JAVA
     for k, v in vals.items():
         out = out.replace(f"@@{k}@@", str(v))
+    if outer is not None:
+        name, a0, a1, da, b0 = outer
+        def axis(lo, hi, step):
+            if not all(math.isfinite(x) for x in (lo, hi, step)) or step <= 0 or hi < lo:
+                raise ValueError("Sweep ranges must be increasing with positive increments.")
+            n = round((hi-lo)/step)
+            if n > 1000 or not math.isclose(lo+n*step, hi, abs_tol=1e-7):
+                raise ValueError("Sweep range must contain at most 1001 evenly spaced points.")
+            return [round(lo+i*step, 8) for i in range(n+1)]
+        if not name.strip() or name == param:
+            raise ValueError("Choose two distinct global parameters.")
+        aa, bb = axis(a0,a1,da), axis(b0,beta_end,d_beta)
+        if len(aa)*len(bb)>10000:
+            raise ValueError("Maximum 10000 operating points.")
+        rows = ",".join(str(a) for a in aa)
+        start = out.index("    // value in the parameter display units")
+        end = out.index("      List<double[]> hist", start)
+        out = out[:start] + r'''    ScalarGlobalParameter outer = (ScalarGlobalParameter)
+      sim.get(GlobalParameterManager.class).getObject("@@OUTER@@");
+    double[] outerValues = { @@VALUES@@ };
+    int task = Integer.parseInt(System.getenv("SLURM_ARRAY_TASK_ID"));
+    double alpha = outerValues[task];
+    double[] targets = { @@TARGETS@@ };
+    File csv = new File(System.getProperty("user.dir"), "beta_results.csv");
+    File ready = new File(System.getProperty("user.dir"), "baseline_ready");
+    int current = -1;
+    if (ready.exists()) {
+      if (Math.abs(outer.getQuantity().getValue()-alpha)>1e-7)
+        throw new RuntimeException("Checkpoint outer parameter mismatch");
+      for (int k=0;k<targets.length;k++)
+        if (Math.abs(beta.getQuantity().getValue()-targets[k])<1e-7) current=k;
+      if (current<0) throw new RuntimeException("Checkpoint inner parameter mismatch");
+    }
+    outer.getQuantity().setValue(alpha);
+    for (int i=current+1; i<targets.length; i++) {
+      double target=targets[i];
+      beta.getQuantity().setValue(target);
+      sim.println("Nested sweep: outer="+alpha+", inner="+target);
+'''.replace("@@OUTER@@",java_str(name)).replace("@@VALUES@@",rows).replace("@@TARGETS@@", ",".join(map(str,bb))) + out[end:]
+        out = out.replace('writeRow(csv, names, target, status, used, values(mons));','writeRow(csv, names, alpha, target, status, used, values(mons));')
+        out = out.replace('double beta, String status','double alpha, double beta, String status')
+        out = out.replace('"beta,status,iterations"','"outer,beta,status,iterations"').replace('r.append(beta)', 'r.append(alpha).append(",").append(beta)')
+        out = out.replace('"beta_%.2f", target','"outer_%.8f_beta_%.8f", alpha, target')
+        out = out.replace('sim.getSimulationIterator().step(CHUNK);\n        used += CHUNK;', 'int batch = Math.min(CHUNK, MAX_ITERS-used);\n        sim.getSimulationIterator().step(batch);\n        used += batch;')
+        out = out.replace('          checkpoint(sim);','          checkpoint(sim);\n          try { ready.createNewFile(); } catch (IOException ex) { throw new RuntimeException(ex); }')
+        out = out.replace('sim.println("BetaContinuation: WARNING checkpoint rename failed; temp file kept at " + tmp.getAbsolutePath());','throw new RuntimeException("Checkpoint rename failed: " + tmp.getAbsolutePath());')
     return out
 
 
@@ -1235,48 +1325,72 @@ def parse_reports(text):
     return out
 
 
+# Bump when the parser changes so existing sessions rebuild their log history.
+RESIDUAL_PARSER_VERSION = 4
+
+
+def residual_header_columns(header, row):
+    """Infer arbitrary names from STAR's right-aligned numeric field ends."""
+    h = header.expandtabs(8)
+    r = row.expandtabs(8)
+    fields = list(re.finditer(r"\S+", r))
+    words = list(re.finditer(r"\S+", h))
+    if not fields or not words or words[0].group() != "Iteration":
+        return None
+    ends = [m.end() for m in fields]
+    word_ends = {m.end() for m in words}
+    if ends[0] == words[0].end() and ends[-1] == words[-1].end() and all(e in word_ends for e in ends):
+        names = [h[x:y].strip() for x, y in zip(ends, ends[1:])]
+    else:
+        # Some log exporters collapse padding but retain explicit field gaps.
+        names = re.split(r"\s{2,}", h.strip())[1:]
+        if len(names) != len(fields) - 1:
+            return None
+    if len(names) != len(fields)-1 or any(not n for n in names) or len(set(names)) != len(names):
+        return None
+    return names
+
+
 def parse_residual_log(text):
-    """Parse the residual table STAR-CCM+ prints in its log -> DataFrame indexed by Iteration."""
+    """Infer schema from each table and reject unresolved column layouts."""
+    header = None
     cols = None
     rows = {}
+    unresolved = set()
     for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped:
+        toks = line.split()
+        if not toks:
             continue
-        toks = stripped.split()
         if toks[0] == "Iteration":
-            second_is_number = False
             if len(toks) > 1:
                 try:
                     float(toks[1])
-                    second_is_number = True
                 except ValueError:
-                    pass
-            if not second_is_number:
-                parts = [p for p in re.split(r"\s{2,}", stripped) if p]
-                if len(parts) < 2:
-                    parts = toks
-                cols = parts[1:]
+                    header, cols = line, None
             continue
-        if cols is None or not toks[0].isdigit():
-            continue
-        vals = toks[1:]
-        if len(vals) < len(cols):
+        if not header or not toks[0].isdigit():
             continue
         try:
-            nums = [float(v) for v in vals[:len(cols)]]
+            nums = [float(v) for v in toks[1:]]
         except ValueError:
+            continue
+        if cols is None:
+            cols = residual_header_columns(header, line)
+        if not cols or len(nums) != len(cols):
+            unresolved.add(header.strip())
             continue
         rows.setdefault(int(toks[0]), {}).update(zip(cols, nums))
     df = pd.DataFrame.from_dict(rows, orient="index").sort_index()
     df.index.name = "Iteration"
+    df.attrs["unresolved_headers"] = sorted(unresolved)
     return df
 
 
 def update_residual_cache(sftp, path, attr, previous):
     """Read only appended complete lines; reset on replacement/truncation."""
     size, mtime = attr.st_size, attr.st_mtime
-    same = previous and previous.get("path") == path
+    same = (previous and previous.get("path") == path
+            and previous.get("parser_version") == RESIDUAL_PARSER_VERSION)
     if same and size == previous["size"] and mtime == previous["mtime"]:
         return previous
     append = same and size > previous["size"] and mtime >= previous["mtime"]
@@ -1316,6 +1430,9 @@ def update_residual_cache(sftp, path, attr, previous):
                 float(tokens[1])
             except ValueError:
                 header = line
+    unresolved = set(parsed.attrs.get("unresolved_headers", []))
+    if append:
+        unresolved.update(previous.get("unresolved_headers", []))
     if old_df is not None:
         if parsed.empty:
             parsed = old_df
@@ -1326,7 +1443,8 @@ def update_residual_cache(sftp, path, attr, previous):
                 parsed = pd.concat([old_df, parsed])
                 parsed = parsed.groupby(level=0, sort=True).last()
     return dict(path=path, size=size, mtime=mtime, anchor=anchor, partial=partial,
-                header=header, df=parsed, tail="\n".join((tail + "\n" + text).splitlines()[-25:]))
+                parser_version=RESIDUAL_PARSER_VERSION,
+                header=header, df=parsed, unresolved_headers=sorted(unresolved), tail="\n".join((tail + "\n" + text).splitlines()[-25:]))
 
 
 def update_case_history(sftp, cpath, logs, previous):
@@ -1341,10 +1459,11 @@ def update_case_history(sftp, cpath, logs, previous):
         return previous
     frames = [v["df"] for v in files.values() if not v["df"].empty]
     df = pd.concat(frames) if frames else pd.DataFrame()
-    df = df.groupby(level=0, sort=True).last()
+    if not df.empty:
+        df = df.groupby(level=0, sort=True).last()
     df.index.name = "Iteration"
     latest = files[logs[-1].filename]
-    return dict(files=files, df=df, name=logs[-1].filename, tail=latest["tail"],
+    return dict(files=files, df=df, unresolved_headers=sorted({h for v in files.values() for h in v.get("unresolved_headers", [])}), name=logs[-1].filename, tail=latest["tail"],
                 size=sum(v["size"] for v in files.values()), mtime=max(v["mtime"] for v in files.values()))
 
 
@@ -1556,7 +1675,7 @@ STAR_RES_COLORS = {
     "Tke":        "#739968",
 }
 STAR_FALLBACK = ["#8E6BB8", "#C77D3A", "#3AA6A0", "#B04A8A", "#777777"]
-STAR_MON_COLOR = "#087A9F"                  # teal line used for every force / moment monitor
+STAR_MON_COLOR = "#35658A"                  # teal line used for every force / moment monitor
 D3_NUM = "format(datum.value, '.10~f')"     # plain decimals, never 1e-5 notation
 
 
@@ -1652,15 +1771,15 @@ def _star_style(chart, title, height=430):
     """White background, centered title, boxed legend inside the plot, grey grid, black axes."""
     import altair as alt
     return (chart
-            .properties(title=alt.TitleParams(title, anchor="middle", fontSize=13, fontWeight="normal", font="Arial", color="#222222"),
-                        height=height, background="white", padding={"top": 10, "right": 10, "bottom": 10, "left": 10})
+            .properties(title=alt.TitleParams(title, anchor="middle", fontSize=14, fontWeight="normal", font="Arial", color="#222222"),
+                        height=height, background="white", padding={"top": 16, "right": 22, "bottom": 14, "left": 14})
             .configure_view(stroke=None, fill="white")
             .configure_axis(labelColor="#222222", titleColor="#222222", labelFontSize=11,
-                            titleFontSize=11, titleFontWeight="normal", gridColor="#D8D8D8", gridWidth=0.65, domainColor="#111111", domainWidth=0.8, tickSize=4, tickWidth=0.8,
-                            tickColor="#222222", grid=True, labelFont="Arial", titleFont="Arial", labelPadding=4, titlePadding=10)
+                            titleFontSize=11, titleFontWeight="normal", gridColor="#D2D6D6", gridWidth=0.8, domainColor="#111111", domainWidth=0.8, tickSize=6, tickWidth=0.8,
+                            tickColor="#222222", grid=True, labelFont="Arial", titleFont="Arial", labelPadding=5, titlePadding=14, labelOverlap=False)
             .configure_legend(orient="top-right", fillColor="white", strokeColor="#222222",
-                              padding=5, offset=12, cornerRadius=0, labelFontSize=11,
-                              labelColor="#222222", symbolType="stroke", symbolStrokeWidth=2))
+                              padding=5, offset=28, cornerRadius=0, labelFontSize=11,
+                              labelColor="#222222", symbolType="stroke", symbolStrokeWidth=2, symbolSize=150, labelLimit=500))
 
 
 def _star_x_minor(alt, x_min, x_max, xscale):
@@ -1670,7 +1789,7 @@ def _star_x_minor(alt, x_min, x_max, xscale):
     major_set = set(major)
     vals = [v for v in range((x_min // sub + 1) * sub, x_max, sub) if v not in major_set]
     return (alt.Chart(pd.DataFrame({"v": pd.Series(vals, dtype=float)}))
-            .mark_rule(color="#EEEEEE", strokeWidth=0.55, clip=True)
+            .mark_rule(color="#E8EBEB", strokeWidth=0.65, clip=True)
             .encode(x=alt.X("v:Q", scale=xscale, axis=alt.Axis(values=major, title="Iteration", format="d", grid=True))))
 
 
@@ -1693,8 +1812,8 @@ def residual_chart(view, cols):
     e_hi = math.ceil(math.log10(long["Residual"].max()))
     if e_hi <= e_lo:
         e_hi = e_lo + 1
-    major = [float(f"{m}e{e}") for e in range(e_lo, e_hi) for m in (1,)] + [float(f"1e{e_hi}")]
-    minor = [float(f"{m}e{e}") for e in range(e_lo, e_hi) for m in range(2, 10)]
+    major = [float(f"{m}e{e}") for e in range(e_lo, e_hi) for m in (1, 5)] + [float(f"1e{e_hi}")]
+    minor = [float(f"{m}e{e}") for e in range(e_lo, e_hi) for m in range(2, 10) if m != 5]
     yscale = alt.Scale(type="log", domain=[float(f"1e{e_lo}"), float(f"1e{e_hi}")], nice=False)
 
     x_max = int(long["Iteration"].max())
@@ -1712,9 +1831,9 @@ def residual_chart(view, cols):
             k += 1
 
     minor_rules = (alt.Chart(pd.DataFrame({"v": pd.Series(minor, dtype=float)}))
-                   .mark_rule(color="#EEEEEE", strokeWidth=0.55, clip=True)
+                   .mark_rule(color="#E8EBEB", strokeWidth=0.65, clip=True)
                    .encode(y=alt.Y("v:Q", scale=yscale, axis=alt.Axis(values=major, labelExpr=D3_NUM, title="Residual", grid=True))))
-    lines = (alt.Chart(long).mark_line(strokeWidth=1.8, interpolate="linear", clip=True)
+    lines = (alt.Chart(long).mark_line(strokeWidth=1.65, interpolate="linear", clip=True)
              .encode(x=alt.X("Iteration:Q", scale=xscale, axis=xaxis),
                      y=alt.Y("Residual:Q", scale=yscale,
                              axis=alt.Axis(values=major, labelExpr=D3_NUM, title="Residual", grid=True)),
@@ -1750,9 +1869,9 @@ def monitor_chart(view, col):
     xaxis = alt.Axis(values=_x_ticks(x_max, x_min), title="Iteration", format="d", grid=True)
 
     minor_rules = (alt.Chart(pd.DataFrame({"v": pd.Series(minor, dtype=float)}))
-                   .mark_rule(color="#EEEEEE", strokeWidth=0.55, clip=True)
+                   .mark_rule(color="#E8EBEB", strokeWidth=0.65, clip=True)
                    .encode(y=alt.Y("v:Q", scale=yscale, axis=alt.Axis(values=ticks, labelExpr=D3_NUM, title=label, grid=True))))
-    line = (alt.Chart(d).mark_line(strokeWidth=1.8, interpolate="linear", clip=True)
+    line = (alt.Chart(d).mark_line(strokeWidth=1.65, interpolate="linear", clip=True)
             .encode(x=alt.X("Iteration:Q", scale=xscale, axis=xaxis),
                     y=alt.Y("Value:Q", scale=yscale,
                             axis=alt.Axis(values=ticks, labelExpr=D3_NUM, title=label, grid=True)),
@@ -2199,6 +2318,8 @@ with tab1:
 
             save_plots_enabled = bool(plot_names)
 
+        outer_sweep = None
+        sweep_error = ""
         if is_beta_mode:
             st.markdown("##### Beta continuation")
             st.caption("The starting beta is read from the converged sim. Each step adds the increment and "
@@ -2207,8 +2328,24 @@ with tab1:
             bc1, bc2 = st.columns(2)
             beta_end = pref_widget(bc1.number_input, "Final beta (deg)", value=10.0, step=1.0)
             d_beta = pref_widget(bc2.number_input, "Beta increment (deg)", value=1.0, step=0.5, format="%.3f")
-            beta_monitors_raw = pref_widget(st.text_area, "Convergence report names (one per line)", value="", help="Exact STAR-CCM+ report names. Required for beta continuation.")
-            beta_monitors = parse_names(beta_monitors_raw)
+            if st.checkbox("Enable nested two-variable sweep", key="nested_sweep"):
+                st.caption("Independent SLURM array cases: each outer value converges its own baseline, then sweeps the inner variable in increasing order. Use a fresh results folder.")
+                outer_name = st.text_input("Outer global parameter name", "Alpha")
+                ac1, ac2, ac3 = st.columns(3)
+                a0 = ac1.number_input("Outer start (deg)", value=0.0)
+                a1 = ac2.number_input("Outer end (deg)", value=20.0)
+                da = ac3.number_input("Outer increment (deg)", value=5.0, min_value=0.000001)
+                b0 = st.number_input("Inner start (deg)", value=0.0)
+                outer_sweep = (outer_name,a0,a1,da,b0)
+            convergence_mode = st.selectbox("Convergence mode", ["Automatic", "Manual", "Fixed iterations"], key="sweep_convergence_mode")
+            beta_monitors = []
+            if convergence_mode == "Manual":
+                beta_monitors_raw = pref_widget(st.text_area, "Convergence report names (one per line)", value="", help="Exact STAR-CCM+ report names.")
+                beta_monitors = parse_names(beta_monitors_raw)
+            elif convergence_mode == "Automatic":
+                st.caption("Uses existing STAR-CCM+ report monitors. No names required. If none exist, the job stops with a diagnostic.")
+            else:
+                st.caption("Runs the maximum iterations per beta at each point; does not certify convergence.")
             bc3, bc4, bc5 = st.columns(3)
             b_chunk = pref_widget(bc3.number_input, "Check every N iterations", min_value=5, max_value=500, value=25, step=5)
             b_window = pref_widget(bc4.number_input, "Window (number of checks)", min_value=2, max_value=50, value=6)
@@ -2219,8 +2356,10 @@ with tab1:
                                      help="Converged when max-min over the window <= tolerance x |mean|.")
             b_abs = pref_widget(bc8.number_input, "Absolute tolerance floor", min_value=0.0, value=0.00001, format="%.7f",
                                      help="Provides a convergence tolerance for reports near zero.")
-            b_stop = pref_widget(st.checkbox, "Stop the sweep if a beta does not converge", value=True)
-            b_ckpt = pref_widget(st.checkbox, "Save a rolling checkpoint after each converged beta (needed for resume)", value=True)
+            b_stop = True
+            st.caption("Sweep stops on nonconvergence or detected divergence.")
+            b_ckpt = True
+            st.caption("Rolling checkpoints enabled; SLURM requeue requested on time-limit warning or termination (up to 10 restarts). Use Terminate Job to cancel.")
             b_each = pref_widget(st.checkbox, "Save a separate simulation at each beta", value=False, key="pref_Also keep a separate .sim for every beta (~4 GB each)")
             beta_all = pref_widget(st.checkbox, "Export all plots at each beta", value=True)
             beta_extra = pref_widget(st.text_area, "Beta plot names (one per line)", value="", disabled=beta_all)
@@ -2288,6 +2427,10 @@ with tab1:
                 "QOS": qos, "EMAIL": email, "PREFIX": sim_file_prefix, "BASESIM": base_sim,
                 "MODULE": star_module, "FORCE": "1" if force_copy else "0", "RESULTS": RESULTS_DIR,
             }, BETA_SBATCH_TEMPLATE)
+        if is_beta_mode and outer_sweep is not None:
+            n_outer = min(1001, max(1, round((a1-a0)/da)+1))
+            sbatch_content = sbatch_content.replace("#SBATCH --requeue", f"#SBATCH --requeue\n#SBATCH --array=0-{n_outer-1}")
+            sbatch_content = sbatch_content.replace('/case_0', '/case_${SLURM_ARRAY_TASK_ID}')
         if is_single_mode:
             sbatch_content = build_sbatch({
                 "JOB": job_name, "ACCOUNT": account, "QOS": qos, "NODES": nodes, "NTASKS": ntasks,
@@ -2313,9 +2456,14 @@ with tab1:
             st.subheader("Beta Continuation Macro (`BetaContinuation.java`)")
             st.markdown("Steps beta from the converged state, warm-starting each increment, and logs "
                         "`beta_results.csv`.")
-            java_content = build_beta_continuation(
+            try:
+                java_content = build_beta_continuation(
                 beta_param, beta_end, d_beta, beta_monitors, b_chunk, b_window, b_min, b_max, b_rel, b_abs,
-                b_stop, b_ckpt, b_each, b_plots, img_w, img_h, sim_file_prefix)
+                True, True, b_each, b_plots, img_w, img_h, sim_file_prefix, outer_sweep, fixed=convergence_mode == "Fixed iterations")
+            except ValueError as exc:
+                sweep_error = str(exc)
+                java_content = ""
+                st.error(sweep_error)
             with st.expander("Generated Java macro"):
                 st.code(java_content, language="java")
         elif is_rbv_mode:
@@ -2385,7 +2533,7 @@ with tab1:
                     "- On convergence: appends a row to `beta_results.csv`, saves PNGs tagged with that beta, "
                     "and saves a checkpoint (temp file then rename, so it can never be 0 bytes).\n"
                     "- Stops on divergence (NaN) or, optionally, on a beta that does not converge.\n"
-                    "- **Resume:** resubmit and it continues from the last converged beta in the checkpoint.\n"
+                    "- **Resume:** requests SLURM requeue on walltime warning or termination, up to 10 restarts; resumes from last checkpoint.\n"
                     "- Needs only the base `.sim`; no `userParamsSweep.csv`, `UpdateParamsaoasweep.java`, "
                     "`mainScript.java` or `hardcopyPlots.java`."
                 )
@@ -2416,7 +2564,7 @@ with tab1:
 with tab2:
     st.subheader("Cluster Execution & Submission")
     if is_beta_mode:
-        st.info(f"Beta continuation output goes to **scratch/{RESULTS_DIR}/case_0/** "
+        st.info(f"Beta continuation output goes to **scratch/{RESULTS_DIR}/{'case_N' if outer_sweep else 'case_0'}/** "
                 "(beta_results.csv, PNGs, checkpoint sim, solver log).")
         st.caption("Expected in your scratch folder (upload via Globus): the converged base .sim only.")
     elif is_rbv_mode:
@@ -2462,7 +2610,16 @@ with tab2:
                 except Exception as e:
                     st.error(f"Execution failed: {e}")
     elif is_beta_mode:
-        if st.button("Prepare Files and Submit Beta Continuation Job", disabled=not beta_monitors):
+        blockers = []
+        if convergence_mode == "Manual" and not beta_monitors:
+            blockers.append("Enter report names or select Automatic / Fixed iterations.")
+        if sweep_error:
+            blockers.append(sweep_error)
+        if outer_sweep is not None and force_copy:
+            blockers.append("Disable restart from base sim for the parallel sweep.")
+        for reason in blockers:
+            st.warning(reason)
+        if st.button("Prepare Files and Submit Parallel Sweep" if outer_sweep else "Prepare Files and Submit Beta Continuation Job", disabled=bool(blockers)):
             if not st.session_state.ssh_connected:
                 st.error("Please connect to PACE using the sidebar credentials first.")
             else:
@@ -2480,12 +2637,21 @@ with tab2:
                                      "Re-upload the converged sim.")
                             sftp.close()
                         else:
-                            rwrite(sftp, S + "BetaContinuation.java", java_content)
-                            rwrite(sftp, S + "run_beta.sbatch", sbatch_content)
+                            if outer_sweep is not None:
+                                if any(x.startswith("case_") for x in sftp.listdir(S + RESULTS_DIR)) if rexists(sftp, S + RESULTS_DIR) else False:
+                                    raise ValueError("Nested sweep requires a new results folder; existing case folders would risk mixing histories.")
+                            import uuid
+                            macro_dir = S + ".sweep_" + uuid.uuid4().hex
+                            sftp.mkdir(macro_dir)
+                            rwrite(sftp, macro_dir + "/BetaContinuation.java", java_content)
+                            rwrite(sftp, macro_dir + "/submitted.flag", "submitted\n")
+                            sbatch_content = sbatch_content.replace("MACROFILE=${ROOT}/BetaContinuation.java", "MACROFILE=" + shlex.quote(macro_dir + "/BetaContinuation.java"))
+                            script_name = macro_dir + "/run_beta.sbatch"
+                            rwrite(sftp, script_name, sbatch_content)
                             sftp.close()
-                            out, err = run_cmd(ssh, "cd " + shlex.quote(SCRATCH) + " && sbatch run_beta.sbatch")
+                            out, err = run_cmd(ssh, "cd " + shlex.quote(SCRATCH) + " && sbatch " + shlex.quote(script_name))
                             st.write(f"✔ BetaContinuation.java written ({beta_param}: step {d_beta:g}° up to {beta_end:g}°).")
-                            st.write(f"✔ Output goes to scratch/{RESULTS_DIR}/case_0/ (beta_results.csv, PNGs, checkpoint).")
+                            st.write(f"✔ Output goes to scratch/{RESULTS_DIR}/" + ("case_N/ (one case per outer value)" if outer_sweep else "case_0/ (beta_results.csv, PNGs, checkpoint)."))
                             if out.strip():
                                 st.success(f"Job submitted: {out.strip()}")
                             if err.strip():
@@ -3075,6 +3241,8 @@ with tab4:
                            f"{ld['size'] / 1e6:.1f} MB - last written "
                            f"{datetime.datetime.fromtimestamp(ld['mtime']).strftime('%H:%M:%S')}")
                 rdf = ld["df"]
+                if ld.get("unresolved_headers"):
+                    st.warning("Some solver rows could not be mapped reliably to their headers and were skipped. Check the raw log formatting.")
                 if rdf.empty:
                     st.warning("No residual table found yet (the case may still be meshing). Last lines of the log:")
                     st.code(ld["tail"], language="text")
@@ -3090,8 +3258,8 @@ with tab4:
                     plot_options = (["Residuals"] if res_cols else []) + mon_cols
                     chosen = st.multiselect(
                         "Plots to show", plot_options,
-                        default=plot_options[:1],
-                        key=f"live_plots_v2_{ld['case']}_{hashlib.sha256(repr((RESULTS_DIR, plot_options)).encode()).hexdigest()[:12]}",
+                        default=plot_options,
+                        key=f"live_plots_v3_{ld['case']}_{hashlib.sha256(repr((RESULTS_DIR, plot_options)).encode()).hexdigest()[:12]}",
                         format_func=lambda name: name if name == "Residuals" else monitor_label(name) + " Plot",
                         help="Residuals use a logarithmic axis. Each other log column has its own linear monitor plot.")
 
@@ -3108,7 +3276,7 @@ with tab4:
                         chart_cache = {"df": rdf, "charts": {}}
                         st.session_state.live_chart_cache = chart_cache
                     charts = chart_cache["charts"]
-                    export_scope = (ssh_host, username, RESULTS_DIR, ld['case'], 'full_history_v2')
+                    export_scope = (ssh_host, username, RESULTS_DIR, ld['case'], 'star_style_v4')
                     if st.button("Prepare all plot downloads", key="pace_prepare_plot_pngs"):
                         try:
                             import altair as alt
@@ -3126,7 +3294,7 @@ with tab4:
                                     suffix += 1
                                 used.add(filename.lower())
                                 with alt.data_transformers.enable("default", max_rows=None):
-                                    specs[filename] = plot.properties(width=1100).to_dict()
+                                    specs[filename] = plot.properties(width=740, height=390).to_dict()
                             if not specs:
                                 raise ValueError("No plottable data available.")
                             st.session_state.pace_browser_export = (export_scope, int(view.index[-1]), specs)
@@ -3139,7 +3307,7 @@ with tab4:
                         archive_name = clean_folder_name(f"{RESULTS_DIR}_case_{ld['case']}_plots") + ".zip"
                         browser_plot_downloads(specs, archive_name)
                     for name in chosen:
-                        chart_key = (int(live_last), name, tuple(quantities) if name == "Residuals" else ())
+                        chart_key = ("star_style_v4", int(live_last), name, tuple(quantities) if name == "Residuals" else ())
                         if chart_key not in charts:
                             if len(charts) >= 12:
                                 charts.pop(next(iter(charts)))
@@ -3150,7 +3318,7 @@ with tab4:
                         if ch is not None:
                             import altair as alt
                             with alt.data_transformers.enable("default", max_rows=None):
-                                st.altair_chart(ch, use_container_width=True)
+                                st.altair_chart(ch, use_container_width=True, theme=None)
                         elif name != "Residuals":
                             st.line_chart(view[[name]])
                         else:
