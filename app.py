@@ -108,7 +108,7 @@ SCRATCH = "scratch"
 MODE_FULL = "Full Automation Pipeline (MainScript + Reports + Plots)"
 MODE_MESH = "Mesh Execution Only"
 MODE_SOLVE = "Full Simulation Run Only (sim must already be meshed)"
-MODE_BETA = "Sweep"
+MODE_BETA = "Parameter Continuation Sweep"
 MODE_SINGLE = "Single Simulation (one case, no parameter sweep)"
 MODE_RBV = "RBV Staged AoA (Akash's landing scripts)"
 
@@ -895,6 +895,8 @@ MACROFILE=${ROOT}/BetaContinuation.java
 echo "Running on host $(hostname)"
 echo "Nodes: ${SLURM_JOB_NODELIST}"
 mkdir -p "${CASEDIR}" || exit 1
+exec 9>"${CASEDIR}/.continuation.lock"
+flock -n 9 || { echo "Case already locked"; exit 1; }
 RC=${SLURM_RESTART_COUNT:-0}
 MAX_RESTARTS=10
 TASK_ID=${SLURM_JOB_ID}
@@ -1243,7 +1245,7 @@ def build_save_plots(names, width, height):
 
 
 def build_beta_continuation(param, beta_end, d_beta, monitors, chunk, window, min_iters, max_iters,
-                            rel_tol, abs_tol, stop_on_fail, save_ckpt, save_each, plots, w, h, prefix, outer=None, fixed=False):
+                            rel_tol, abs_tol, stop_on_fail, save_ckpt, save_each, plots, w, h, prefix, outer=None, fixed=False, start=None, cfl_mode="Simulation settings", cfl_limit=100.0):
     q = lambda names: ", ".join(f'"{java_str(n)}"' for n in names)
     jb = lambda b: "true" if b else "false"
     vals = {
@@ -1303,6 +1305,80 @@ def build_beta_continuation(param, beta_end, d_beta, monitors, chunk, window, mi
         out = out.replace('sim.getSimulationIterator().step(CHUNK);\n        used += CHUNK;', 'int batch = Math.min(CHUNK, MAX_ITERS-used);\n        sim.getSimulationIterator().step(batch);\n        used += batch;')
         out = out.replace('          checkpoint(sim);','          checkpoint(sim);\n          try { ready.createNewFile(); } catch (IOException ex) { throw new RuntimeException(ex); }')
         out = out.replace('sim.println("BetaContinuation: WARNING checkpoint rename failed; temp file kept at " + tmp.getAbsolutePath());','throw new RuntimeException("Checkpoint rename failed: " + tmp.getAbsolutePath());')
+    if outer is None and start is not None:
+        if d_beta <= 0 or beta_end < start or not math.isclose(start+round((beta_end-start)/d_beta)*d_beta,beta_end,abs_tol=1e-7):
+            raise ValueError("Start/end must align with a positive increment.")
+        out = out.replace('    int nSteps =', '    if (beta0 > BETA_END + 1e-7 || beta0 < '+repr(float(start))+' - 1e-7) throw new RuntimeException("Checkpoint outside requested range");\n    int nSteps =',1)
+        a = out.index("    // value in the parameter display units")
+        b = out.index("      List<double[]> hist",a)
+        targets = [round(start+i*d_beta,8) for i in range(round((beta_end-start)/d_beta)+1)]
+        if len(targets)>1001: raise ValueError("Maximum 1001 points.")
+        out = out[:a] + r'''    double[] targets = { @@TARGETS@@ };
+    File csv = new File(System.getProperty("user.dir"), "beta_results.csv");
+    File ready = new File(System.getProperty("user.dir"), "baseline_ready");
+    int current = -1;
+    if (ready.exists()) {
+      for (int k=0;k<targets.length;k++) if (Math.abs(beta.getQuantity().getValue()-targets[k])<1e-7) current=k;
+      if (current<0) throw new RuntimeException("Checkpoint beta not on requested grid");
+    } else if (csv.exists()) { throw new RuntimeException("Legacy single sweep: resume with Specify starting beta disabled"); }
+    for (int i=current+1;i<targets.length;i++) {
+      double target=targets[i];
+      beta.getQuantity().setValue(target);
+'''.replace("@@TARGETS@@", ",".join(map(str,targets))) + out[b:]
+        out = out.replace('          checkpoint(sim);','          checkpoint(sim);\n          try { ready.createNewFile(); } catch (IOException ex) { throw new RuntimeException(ex); }')
+        out = out.replace('sim.println("BetaContinuation: WARNING checkpoint rename failed; temp file kept at " + tmp.getAbsolutePath());','throw new RuntimeException("Checkpoint rename failed");')
+    if cfl_mode != "Simulation settings":
+        code = r'''      star.coupledflow.CoupledImplicitSolver solver = (star.coupledflow.CoupledImplicitSolver) sim.getSolverManager().getSolver(star.coupledflow.CoupledImplicitSolver.class);
+      star.coupledflow.CourantNumberController controller = solver.getCourantNumberController();
+'''
+        if cfl_mode == "Fixed CFL":
+            code += r'''      controller.getCourantNumberControlOption().setSelected(star.coupledflow.CourantNumberControlOption.Type.CONSTANT_CFL);
+      star.coupledflow.ConstantCourantNumberControl fixedControl = (star.coupledflow.ConstantCourantNumberControl)controller.getCourantNumberControl();
+      fixedControl.getCFLQuantity().setValue(@@LIMIT@@);
+      double actualCfl = fixedControl.getCFLQuantity().getValue();
+      if (Math.abs(actualCfl-@@LIMIT@@)>1e-8 || !Double.isFinite(actualCfl)) throw new RuntimeException("Fixed CFL readback mismatch: " + actualCfl);
+      sim.println("Verified fixed CFL: " + actualCfl);
+'''
+        else:
+            code += r'''      try {
+        Object control = controller.getCourantNumberControl();
+        sim.println("CFL control class: " + control.getClass().getName());
+        if (!control.getClass().getSimpleName().toLowerCase(Locale.US).contains("automatic")) throw new RuntimeException("Checkpoint must use Automatic CFL");
+        boolean applied = false;
+        for (java.lang.reflect.Method getter : control.getClass().getMethods()) {
+          String n = getter.getName().toLowerCase(Locale.US);
+          if (getter.getParameterCount()!=0 || !n.startsWith("get") || !(n.contains("max") && (n.contains("cfl") || n.contains("courant")))) continue;
+          sim.println("CFL candidate: " + getter.toGenericString());
+          try {
+            Object q = getter.invoke(control);
+            if (q instanceof Number) {
+              java.lang.reflect.Method setter = control.getClass().getMethod("set"+getter.getName().substring(3), double.class);
+              setter.invoke(control, @@LIMIT@@);
+              q = getter.invoke(control);
+            } else {
+              q.getClass().getMethod("setValue", double.class).invoke(q, @@LIMIT@@);
+              q = q.getClass().getMethod("getValue").invoke(q);
+            }
+            if (!(q instanceof Number) || !Double.isFinite(((Number)q).doubleValue()) || Math.abs(((Number)q).doubleValue()-@@LIMIT@@)>1e-8) throw new RuntimeException("CFL readback mismatch: " + q);
+            sim.println("Verified automatic maximum CFL: " + q);
+            applied=true; break;
+          } catch (Exception candidateError) { sim.println("CFL candidate failed: " + candidateError); }
+        }
+        if (!applied) {
+          for (java.lang.reflect.Method m : control.getClass().getMethods()) {
+            String n=m.getName().toLowerCase(Locale.US);
+            if (n.contains("cfl") || n.contains("courant") || n.contains("max")) sim.println("CFL API: " + m.toGenericString());
+          }
+          throw new RuntimeException("Automatic maximum CFL not verified; use Fixed CFL or recorded STAR macro");
+        }
+      } catch (Exception ex) {
+        sim.println("CFL override failed: " + ex);
+        for (Throwable cause=ex.getCause(); cause!=null; cause=cause.getCause()) sim.println("CFL cause: " + cause);
+        throw new RuntimeException("CFL override failed", ex);
+      }
+'''
+        out = out.replace('      List<double[]> hist',code.replace('@@LIMIT@@',repr(float(cfl_limit)))+'      sim.println("Continuation CFL override: '+str(float(cfl_limit))+'");\n      List<double[]> hist',1)
+    out = out.replace('sim.println("BetaContinuation: WARNING checkpoint rename failed; temp file kept at " + tmp.getAbsolutePath());', 'throw new RuntimeException("Checkpoint rename failed");')
     return out
 
 
@@ -2319,17 +2395,25 @@ with tab1:
             save_plots_enabled = bool(plot_names)
 
         outer_sweep = None
+        sweep_resume = False
+        sweep_cases = ""
+        single_start = None
+        sweep_cfl_mode = "Simulation settings"
+        sweep_cfl_limit = 100.0
         sweep_error = ""
         if is_beta_mode:
-            st.markdown("##### Beta continuation")
-            st.caption("The starting beta is read from the converged sim. Each step adds the increment and "
+            st.markdown("##### Parameter continuation")
+            sweep_resume = st.checkbox("Resume existing checkpoints", value=False)
+            sweep_cfl_mode = st.selectbox("Continuation CFL control", ["Simulation settings", "Automatic CFL maximum (experimental)", "Fixed CFL"])
+            sweep_cfl_limit = st.number_input("Continuation CFL limit / fixed value", min_value=0.1, value=100.0, disabled=sweep_cfl_mode == "Simulation settings")
+            st.caption("By default the starting beta is read from the converged sim. Each step adds the increment and "
                        "re-uses the converged flow field (no re-initialization).")
             beta_param = pref_widget(st.text_input, "Beta global parameter name", value="Beta")
             bc1, bc2 = st.columns(2)
             beta_end = pref_widget(bc1.number_input, "Final beta (deg)", value=10.0, step=1.0)
             d_beta = pref_widget(bc2.number_input, "Beta increment (deg)", value=1.0, step=0.5, format="%.3f")
             if st.checkbox("Enable nested two-variable sweep", key="nested_sweep"):
-                st.caption("Independent SLURM array cases: each outer value converges its own baseline, then sweeps the inner variable in increasing order. Use a fresh results folder.")
+                st.caption("Independent SLURM array cases: each outer value converges its own baseline, then sweeps the inner variable in increasing order. Use the original outer range when resuming.")
                 outer_name = st.text_input("Outer global parameter name", "Alpha")
                 ac1, ac2, ac3 = st.columns(3)
                 a0 = ac1.number_input("Outer start (deg)", value=0.0)
@@ -2337,6 +2421,10 @@ with tab1:
                 da = ac3.number_input("Outer increment (deg)", value=5.0, min_value=0.000001)
                 b0 = st.number_input("Inner start (deg)", value=0.0)
                 outer_sweep = (outer_name,a0,a1,da,b0)
+                if sweep_resume:
+                    sweep_cases = st.text_input("Array case IDs to resume (e.g. 0,2 or 0-2)", "0")
+            elif st.checkbox("Specify starting beta", value=False):
+                single_start = st.number_input("Starting beta (deg)", value=0.0)
             convergence_mode = st.selectbox("Convergence mode", ["Automatic", "Manual", "Fixed iterations"], key="sweep_convergence_mode")
             beta_monitors = []
             if convergence_mode == "Manual":
@@ -2459,7 +2547,7 @@ with tab1:
             try:
                 java_content = build_beta_continuation(
                 beta_param, beta_end, d_beta, beta_monitors, b_chunk, b_window, b_min, b_max, b_rel, b_abs,
-                True, True, b_each, b_plots, img_w, img_h, sim_file_prefix, outer_sweep, fixed=convergence_mode == "Fixed iterations")
+                True, True, b_each, b_plots, img_w, img_h, sim_file_prefix, outer_sweep, fixed=convergence_mode == "Fixed iterations", start=single_start, cfl_mode=sweep_cfl_mode, cfl_limit=sweep_cfl_limit)
             except ValueError as exc:
                 sweep_error = str(exc)
                 java_content = ""
@@ -2615,6 +2703,8 @@ with tab2:
             blockers.append("Enter report names or select Automatic / Fixed iterations.")
         if sweep_error:
             blockers.append(sweep_error)
+        if force_copy:
+            blockers.append("Use a new results folder instead of overwriting checkpoints.")
         if outer_sweep is not None and force_copy:
             blockers.append("Disable restart from base sim for the parallel sweep.")
         for reason in blockers:
@@ -2637,9 +2727,43 @@ with tab2:
                                      "Re-upload the converged sim.")
                             sftp.close()
                         else:
-                            if outer_sweep is not None:
-                                if any(x.startswith("case_") for x in sftp.listdir(S + RESULTS_DIR)) if rexists(sftp, S + RESULTS_DIR) else False:
-                                    raise ValueError("Nested sweep requires a new results folder; existing case folders would risk mixing histories.")
+                            res_root = S + RESULTS_DIR
+                            existing = rexists(sftp, res_root) and any(x.startswith("case_") for x in sftp.listdir(res_root))
+                            if existing and not sweep_resume:
+                                raise ValueError("Existing cases: select Resume existing checkpoints or use a new folder.")
+                            if sweep_resume:
+                                ids = parse_array_range(sweep_cases) if outer_sweep else [0]
+                                if not ids or min(ids)<0 or (outer_sweep and max(ids)>=n_outer):
+                                    raise ValueError("Case IDs outside original outer range.")
+                                for i in ids:
+                                    case = res_root + f"/case_{i}/"
+                                    if not rexists(sftp, case + sim_file_prefix + "_beta.sim") or sftp.stat(case + sim_file_prefix + "_beta.sim").st_size < 10000000:
+                                        raise ValueError(f"Case {i}: checkpoint missing or too small.")
+                                    if outer_sweep and not rexists(sftp, case + "baseline_ready"):
+                                        raise ValueError(f"Case {i}: no successful baseline marker.")
+                                    if rexists(sftp, case + "sweep_finished.flag"):
+                                        raise ValueError(f"Case {i} already finished; exclude it from recovery.")
+                                if outer_sweep:
+                                    sbatch_content = sbatch_content.replace(f"#SBATCH --array=0-{n_outer-1}", "#SBATCH --array=" + ",".join(map(str, sorted(set(ids)))))
+                                sbatch_content = sbatch_content.replace('  if [ ! -s "${BASESIMSRC}" ]; then', '  echo "Recovery checkpoint missing; refusing fresh start"; exit 1\n  if [ ! -s "${BASESIMSRC}" ]; then',1)
+                            requested_ids = set(ids if sweep_resume else (range(n_outer) if outer_sweep else [0]))
+                            queued, qerr = run_cmd(ssh, "squeue -h -r -u " + shlex.quote(username) + " -o '%j|%i'")
+                            if qerr.strip():
+                                raise ValueError("Queue verification failed: " + qerr.strip())
+                            conflicts = []
+                            for line in queued.splitlines():
+                                if not line.strip():
+                                    continue
+                                name, sep, jid = line.strip().partition("|")
+                                if not sep:
+                                    raise ValueError("Unexpected queue response; refusing unsafe submission.")
+                                if name.strip() != job_name:
+                                    continue
+                                match = re.fullmatch(r"[0-9]+_([0-9]+)", jid.strip())
+                                if not outer_sweep or not match or int(match.group(1)) in requested_ids:
+                                    conflicts.append(jid.strip())
+                            if conflicts:
+                                raise ValueError("Requested case overlaps an active job (or its case ID is unknown): " + ", ".join(conflicts))
                             import uuid
                             macro_dir = S + ".sweep_" + uuid.uuid4().hex
                             sftp.mkdir(macro_dir)
