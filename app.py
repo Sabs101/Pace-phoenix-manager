@@ -1045,7 +1045,55 @@ def build_rbv_sbatch(job, account, nodes, ntasks, mem, walltime, qos, array, ema
                  rbv_file("slurmSubmitJob_aoasweep.sh"), flags=re.M)
     out = out.replace("${SLURM_SUBMIT_DIR}/Results/case_", "${SLURM_SUBMIT_DIR}/case_")
     out = re.sub(r"^module load starccmplus/\S+", "module load " + module, out, flags=re.M)
-    return out.replace("\r\n", "\n")
+    out = out.replace("\r\n", "\n")
+    # Native requeue is preferred; a separate dependent recovery job handles
+    # terminal PREEMPTED/TIMEOUT states even if the solver shell was killed.
+    out = re.sub(r"^#SBATCH --mail-type=.*$", "#SBATCH --mail-type=BEGIN,END,FAIL,ARRAY_TASKS", out, flags=re.M)
+    out = re.sub(r"^trap .* TERM$", "trap 'exit 143' TERM", out, flags=re.M)
+    # Do not discard checkpoint candidates on a recovery attempt.
+    out = out.replace('rm -f "$f" && echo "removed $(basename "$f") (iteration $it): older autosave, not needed"', 'echo "Keeping older autosave: $f"')
+    out = out.replace('echo "WARNING: the newest autosave $(basename "$CKPT") is empty; starting from the template instead"', 'echo "ERROR: autosave is empty; refusing fresh start"; exit 1')
+    return out
+
+
+def build_rbv_recovery_script():
+    return r'''#!/bin/bash
+set -eu
+cd "$SLURM_SUBMIT_DIR"
+parent=$1
+case_id=$2
+case_dir="case_$case_id"
+exec 9>"$case_dir/.pace_recovery.lock"
+flock -n 9 || exit 0
+for attempt in $(seq 1 12); do
+  state=$(sacct -X -n -P -j "$parent" -o JobID,State | awk -F'|' -v id="$parent" '$1==id {print $2; exit}')
+  state=${state%% *}; state=${state%+}
+  case "$state" in PREEMPTED|TIMEOUT|NODE_FAIL|COMPLETED|FAILED|CANCELLED|OUT_OF_MEMORY) break;; esac
+  sleep 10
+done
+case "$state" in PREEMPTED|TIMEOUT|NODE_FAIL) ;; *) echo "No recovery for $parent: $state"; exit 0;; esac
+[ ! -f "$case_dir/case_finished.flag" ] || exit 0
+for d in "$PWD" "$(dirname "$PWD")"; do
+  for id in "$parent" "${parent%%_*}"; do
+    [ ! -e "$d/.pace_stop_$id" ] || exit 0
+  done
+  if [ -e "$d/.pace_stop_all" ] && [ "$d/.pace_stop_all" -nt "$case_dir/.pace_recovery_start" ]; then exit 0; fi
+done
+n=$(cat "$case_dir/resubmit_count" 2>/dev/null || echo 0)
+[[ "$n" =~ ^[0-9]+$ ]] || exit 1
+[ "$n" -lt 10 ] || { echo "Retry limit reached"; exit 0; }
+# Require a nonempty autosave rather than silently remeshing.
+find "$case_dir" -maxdepth 1 -name '*@*.sim' -type f -size +0c -print -quit | grep -q . || { echo "No usable autosave; manual recovery required"; exit 0; }
+# Refuse to submit if a solver task for this case is already active.
+queue=$(squeue -h -r -u "$USER" -o '%i|%Z|%j') || exit 1
+if printf '%s\n' "$queue" | awk -F'|' -v d="$PWD" -v c="$case_id" '$2==d && $3!="pace-rbv-recovery" && $1 ~ ("_" c "$") {found=1} END {exit !found}'; then exit 0; fi
+new=$(sbatch --parsable --array="$case_id" rbv_run.sbatch)
+new=${new%%;*}
+printf '%s\n' "$((n+1))" > "$case_dir/resubmit_count"
+echo "Recovery $((n+1))/10: $parent -> ${new}_$case_id"
+# Register next independent watcher before leaving this allocation.
+sbatch --dependency="afterany:${new}_$case_id" --array="$case_id" rbv_recovery.sbatch "${new}_$case_id" "$case_id"
+'''
 
 
 def parse_array_range(spec):
@@ -2463,7 +2511,7 @@ with tab1:
             st.markdown("##### RBV staged angle-of-attack run")
             st.caption("Akash's scripts: mesh once, then step alpha through the stages below in one continuous "
                        "solution (no reset between stages). If embers preempts a case (usually after ~2 h) or it hits the "
-                       "walltime, it resubmits itself (up to 10 times) and continues from STAR's newest autosave. "
+                       "walltime, an independent recovery job checks SLURM accounting and can resubmit up to 10 times from an autosave. "
                        "Cancelling with Terminate Job stops it for good. The 'alpha' column of the CSV is overwritten by the stages.")
             _default = [{"alpha (deg)": a, "iterations": i, "QCR": q} for a, i, q in rbv_default_stages()]
             _edited = st.data_editor(pd.DataFrame(_default), num_rows="dynamic", key="rbv_stage_editor",
@@ -2572,9 +2620,9 @@ with tab1:
                     "save `caseN_solved.sim`, export `reports.out` / `params.out`, save every plot as a PNG.\n"
                     "- **Resume:** STAR's Auto Save (set inside the sim) writes `caseN_1@<iter>.sim`. A resubmitted job "
                     "loads the newest one and carries on at the right stage and iteration.\n"
-                    "- **Auto-resubmit:** when embers preempts a case or it hits the walltime, the job submits itself "
-                    "again (up to 10 times per case; count in `case_N/resubmit_count`). Cancels made with the app's "
-                    "Terminate buttons are never resubmitted. From a terminal, `touch <scratch>/.pace_stop_<jobid>` "
+                    "- **Auto-resubmit:** when SLURM records PREEMPTED, TIMEOUT or NODE_FAIL, a dependent recovery job submits the case "
+                    "again (up to 10 times per case; count in `case_N/resubmit_count`). Recovery checks cancellation markers before resubmitting. "
+                    "A missing autosave stops automatic recovery. From a terminal, `touch <scratch>/.pace_stop_<jobid>` "
                     "before `scancel` does the same.\n"
                     "- A case with `case_finished.flag` is skipped; tick 'Start from scratch' to rerun it.\n"
                     "- STAR's settings go to `<results>/.starhome`, so it works even if your PACE home folder is missing."
@@ -2817,6 +2865,11 @@ with tab2:
                         rwrite(sftp, f"{folder}/{name}", java_content if name == "run.java" else rbv_file(name))
                     rwrite(sftp, f"{folder}/userParamsSweep.csv", "\n".join(rows) + "\n")
                     rwrite(sftp, f"{folder}/rbv_run.sbatch", sbatch_content)
+                    recovery_header = ("#!/bin/bash\n#SBATCH --job-name=pace-rbv-recovery\n"
+                                       f"#SBATCH --account={account}\n#SBATCH --qos={qos}\n"
+                                       "#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --mem=256M\n"
+                                       "#SBATCH --time=00:05:00\n#SBATCH --output=case_%a/recovery-%A_%a.out\n")
+                    rwrite(sftp, f"{folder}/rbv_recovery.sbatch", recovery_header + build_rbv_recovery_script().split("\n", 1)[1])
                     sftp.close()
                     q = shlex.quote
                     fresh = "1" if force_copy else "0"
@@ -2828,7 +2881,11 @@ with tab2:
                              "if [ " + fresh + " = 1 ] || [ ! -s case_$i/case$i.sim ]; then cp "
                              + q(SCRATCH + "/" + base_sim) + " case_$i/case$i.sim; fi; "
                              'sed -n "1p;$((i+2))p" userParamsSweep.csv > case_$i/userParams.csv; '
-                             "cp userParamsSweep.csv case_$i/; done; sbatch rbv_run.sbatch")
+                             "cp userParamsSweep.csv case_$i/; touch case_$i/.pace_recovery_start; done; "
+                             "job=$(sbatch --parsable rbv_run.sbatch); job=${job%%;*}; echo Submitted batch job $job; "
+                             "for i in " + " ".join(str(c) for c in cases) + "; do "
+                             "sbatch --dependency=afterany:${job}_$i --array=$i rbv_recovery.sbatch ${job}_$i $i "
+                             "|| echo WARNING: recovery watcher submission failed for case $i >&2; done")
                     out, err = run_cmd(ssh, setup)
                     for item in [f"Uploaded {len(RBV_MACROS)} macros, userParamsSweep.csv and rbv_run.sbatch to scratch/{RESULTS_DIR}/.",
                                  f"run.java stages: " + "; ".join(f"alpha {a:g} deg x {i} ({'QCR' if qq else 'Linear'})" for a, i, qq in rbv_stages),
