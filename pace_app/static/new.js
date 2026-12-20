@@ -1,0 +1,313 @@
+// New run, in three steps: the simulation, what to run, then check and submit.
+import { api, ask, clearFields, confirm, count, field, h, icon, markField, problemBox, size, when, working } from "./lib.js";
+import { pathLine } from "./drawing.js";
+import { claim, mayStopUpload, onUpload, startUpload, stopUpload, upload, uploading, uploadText } from "./uploads.js";
+
+const STEPS = ["Simulation", "Cases", "Check and submit"];
+const KINDS = {
+  single: ["One simulation", "Runs the file once, with the settings saved inside it."],
+  sweep: ["A sweep of many cases", "Runs the same model several times, such as at different angles or speeds."],
+  rbv: ["RBV staged landing", "Akash's scripts. Meshes once, then steps through the angles below without starting over."],
+  continuation: ["Sideslip continuation", "Starts from a solved file and steps the angle, reusing each solution for the next."],
+  mesh: ["Mesh only", "Builds the mesh, saves the file and stops."],
+};
+const load = () => { try { return JSON.parse(sessionStorage.getItem("pace-draft")); } catch { return null; } };
+const store = (draft) => { try { sessionStorage.setItem("pace-draft", JSON.stringify(draft)); } catch { /* private window */ } };
+/** Which draft is waiting on the New run page, if any. */
+export const draftId = () => load()?.id;
+/** Start the next new run from these settings: a preset, or an earlier run. */
+export function useDraft(spec, from = "", { step = 0, all = false, advanced = false } = {}) { store({ id: crypto.randomUUID(), spec: { ...spec, rows: spec.planned?.length ? spec.planned : spec.rows || [], planned: [] }, step, from, all, advanced, prepared: true }); }
+
+export function newRunView(main, _, app) {
+  const { defaults, stages, rbv_table, email } = app.state, saved = load();
+  const spec = { ...defaults, email, ...(saved?.spec || {}) };
+  if (!spec.email) spec.email = email;
+  let step = saved?.step || 0, file = saved?.file || (saved?.spec?.sim ? { path: saved.spec.sim, name: saved.spec.sim.split("/").pop() } : null), from = saved?.from || "", checking = null, paid = false, testOnly = !saved?.all, checked = null;
+  const id = saved?.id || crypto.randomUUID(), mine = () => upload?.owner === id, sendingMine = () => mine() && uploading();
+  const keep = () => store({ id, spec, step, file, from, all: !testOnly, advanced: saved?.advanced });
+  const form = h("form", { class: "stack", onsubmit: (e) => { e.preventDefault(); next(); } }), side = h("aside", { "aria-label": "Summary" }), track = h("div", { class: "track" });
+  main.append(h("div", { class: "wizard" }, track, form, side));
+  document.body.classList.add("on-new");
+  const resumed = !!saved && !from && !saved.prepared && (saved.step > 0 || !!saved.file || !!saved.spec?.name);
+  async function startOver() {
+    if (mine()) { if (!await mayStopUpload()) return; stopUpload(); }
+    sessionStorage.removeItem("pace-draft");
+    app.refresh();
+  }
+
+  const set = (key, value, redraw) => { spec[key] = value; keep(); summary(); if (redraw) draw(); };
+  const text = (key, props = {}) => h("input", { value: spec[key] ?? "", oninput: (e) => set(key, e.target.value), ...props });
+  const num = (key, props = {}) => h("input", { type: "number", inputmode: "decimal", step: "any", value: String(spec[key] ?? ""), oninput: (e) => set(key, e.target.value === "" ? null : Number(e.target.value)), ...props });
+  const tick = (key, title, help, redraw) => h("label", { class: "choice" }, h("input", { type: "checkbox", checked: !!spec[key], onchange: (e) => set(key, e.target.checked, redraw) }), h("span", {}, h("b", {}, title), help && h("small", {}, help)));
+  const table = () => ["sweep", "rbv"].includes(spec.kind);
+  const cases = () => spec.kind === "continuation" && spec.outer_name ? Math.max(1, Math.round((spec.outer_end - spec.outer_start) / spec.outer_step) + 1) : table() ? (step === 2 && testing() ? 1 : spec.rows.length) : 1;
+
+  function summary() {
+    const item = (label, value) => value && [h("dt", {}, label), h("dd", {}, value)];
+    side.replaceChildren(...[h("h2", {}, spec.name || "Your run"), h("dl", {}, [
+      item("Simulation", file?.name || (sendingMine() && `${upload.name}, uploading`)), item("Running", KINDS[spec.kind][0] + (table() || cases() > 1 ? `, ${count(cases(), "case")}` : "")),
+      item("Iterations", spec.kind === "rbv" ? spec.stages.reduce((n, x) => n + Number(x[1] || 0), 0).toLocaleString() + " per case" : ["single", "sweep"].includes(spec.kind) && Number(spec.iterations).toLocaleString()),
+      item("Queue", spec.queue === "embers" ? "Free" : `Paid, from ${spec.account}`), item("Started from", from)].filter(Boolean).map((pair) => h("div", {}, pair))),
+      resumed && h("p", { class: "quiet small", style: "margin-top:16px" }, "These are the settings you were working on earlier."),
+      (resumed || from || file || step > 0) && h("p", { style: "margin-top:10px" }, h("button", { class: "link", type: "button", onclick: startOver }, "Start over"))].filter(Boolean));
+  }
+
+  function draw(focus) {
+    track.replaceChildren(pathLine(STEPS.map((label) => ({ label, share: 1 })), step + .5, "live", STEPS.map((label, i) => h("button", { type: "button", disabled: i >= step, onclick: () => go(i) }, label))));
+    form.replaceChildren(...[[simulation, whatToRun, review][step]()].flat().filter(Boolean));
+    summary();
+    if (focus) { form.querySelector("h1")?.focus(); window.scrollTo(0, 0); }
+  }
+  function go(to) { step = to; keep(); draw(true); }
+  const heading = (words) => h("h1", { tabindex: "-1", style: "outline:none" }, words);
+  const end = (label, back = true) => h("div", { class: "steps-end" }, h("button", { class: "primary" }, label), back && h("button", { type: "button", onclick: () => go(step - 1) }, "Back"));
+
+  function next() {
+    clearFields(form);
+    const stop = (detail, message, help = "") => markField(form, { detail, message, help });
+    if (step === 0) {
+      if (!spec.sim && !sendingMine()) return stop("sim", "Choose a simulation first");
+      if (!spec.name.trim()) return stop("name", "Give the run a name");
+    }
+    if (step === 1 && table()) {
+      if (!spec.columns.some((c) => c.trim())) return stop("rows", "Name at least one parameter");
+      const bad = spec.rows.findIndex((r) => spec.columns.some((c, i) => c.trim() && (String(r[i] ?? "").trim() === "" || !Number.isFinite(Number(r[i])))));
+      if (!spec.rows.length || bad >= 0) return stop("rows", spec.rows.length ? `Case ${bad} needs a number in every column` : "Add at least one case");
+    }
+    if (step === 1 && !spec.sim) return form.querySelector(".steps-end").after(h("p", { class: "problem", role: "alert" }, sendingMine() ? "The file is still uploading. You can go on as soon as it's done." : "Go back and choose a simulation first."));
+    if (step < 2) return go(step + 1);
+    submit();
+  }
+
+  // When the upload lands, take the file, whichever step is showing.
+  let showUpload = () => {};
+  const landed = () => mine() && upload.state === "done" && !file;
+  const take = () => { file = upload.result; spec.sim = file.path; stopUpload(); keep(); };
+  const unhook = onUpload(() => {
+    if (landed()) { take(); form.querySelectorAll(".steps-end ~ .problem").forEach((e) => e.remove()); }
+    if (step === 0) showUpload();
+    summary();
+  });
+
+  // ---------------------------------------------------------------- step 1
+  function simulation() {
+    const name = text("name", { placeholder: "Kestrel alpha 12", maxlength: 60 }), place = h("div", { "data-field": "sim", class: "stack" });
+    const choose = (f) => {
+      file = f; spec.sim = f.path;
+      if (!spec.name) { spec.name = f.name.replace(/\.sim$/i, "").replace(/[_-]+/g, " ").trim().slice(0, 60); name.value = spec.name; }
+      keep(); summary(); picker();
+    };
+    function picker() {
+      if (!file && mine()) return sending();
+      if (file) {
+        place.replaceChildren(h("div", { class: "picked" }, h("div", {}, h("b", {}, file.name), h("p", { class: "quiet small" }, file.size ? `${size(file.size)}, on PACE` : "On PACE")), h("button", { class: "link", type: "button", onclick: () => { file = null; spec.sim = ""; keep(); summary(); picker(); } }, "Choose a different file")));
+        return;
+      }
+      const input = h("input", { type: "file", accept: ".sim", class: "sr", tabindex: "-1", onchange: () => input.files[0] && send(input.files[0]) });
+      const drop = h("div", { class: "drop", ondragover: (e) => { e.preventDefault(); drop.classList.add("over"); }, ondragleave: () => drop.classList.remove("over"), ondrop: (e) => { e.preventDefault(); drop.classList.remove("over"); if (e.dataTransfer.files[0]) send(e.dataTransfer.files[0]); } },
+        h("h3", {}, "From this laptop"), h("p", { class: "quiet" }, "Drop a .sim file here, or choose one."), h("button", { type: "button", onclick: () => input.click() }, "Choose a .sim file"), input);
+      const list = h("div", { class: "pick-list" }, h("p", { class: "quiet", style: "padding:12px 0" }, "Looking for files on PACE."));
+      const search = h("input", { type: "search", placeholder: "Find by name", "aria-label": "Find a file on PACE", hidden: true });
+      place.replaceChildren(drop, h("div", {}, h("h3", { style: "margin-bottom:10px" }, "Already on PACE"), search, list));
+      api("/sims").then(({ sims }) => {
+        const fill = () => {
+          const found = sims.filter((f) => f.path.toLowerCase().includes(search.value.toLowerCase()));
+          list.replaceChildren(...(found.length ? found.map((f) => h("label", {}, h("input", { type: "radio", name: "sim", onchange: () => choose(f) }), h("span", {}, h("b", {}, f.name), h("small", { class: "quiet small" }, f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "Scratch folder")), h("span", { class: "quiet small" }, `${size(f.size)}, ${when(f.changed)}`)))
+            : [h("p", { class: "quiet", style: "padding:12px 0" }, sims.length ? "No file matches that." : "No .sim files there yet. Upload one above.")]));
+        };
+        search.hidden = sims.length < 6; search.oninput = fill; fill();
+        const wanted = spec.sim && sims.find((f) => f.path === spec.sim);
+        if (wanted) choose(wanted);
+      }).catch((problem) => list.replaceChildren(problemBox(problem)));
+    }
+    async function send(f, replace = false) {
+      if (!/\.sim$/i.test(f.name)) { place.append(h("div", { class: "problem", role: "alert" }, `${f.name} isn't a .sim file`)); return; }
+      if (!spec.name) { spec.name = f.name.replace(/\.sim$/i, "").replace(/[_-]+/g, " ").trim().slice(0, 60); name.value = spec.name; }
+      if (!await mayStopUpload("Stop it and upload this one")) return;
+      startUpload(f, id, replace); keep(); summary(); picker();
+    }
+    /** The upload itself lives in uploads.js; this only shows how it's going. */
+    function sending() {
+      const u = upload;
+      if (u.state === "exists") {
+        place.replaceChildren(h("div", { class: "notice" }, h("h3", {}, u.problem.title), h("p", {}, u.problem.help), h("div", { class: "row" },
+          h("button", { class: "primary", type: "button", onclick: () => { const path = u.problem.detail; stopUpload(); choose({ path, name: path.split("/").pop(), size: u.size }); } }, "Use the copy on PACE"),
+          h("button", { type: "button", onclick: () => send(u.file, true) }, "Replace it"), h("button", { class: "link", type: "button", onclick: () => { stopUpload(); picker(); } }, "Cancel"))));
+      } else if (u.state === "failed") {
+        place.replaceChildren(problemBox(Object.assign(new Error(u.problem.title), u.problem), h("button", { class: "primary", type: "button", onclick: () => send(u.file) }, "Try again"), h("button", { type: "button", onclick: () => { stopUpload(); picker(); } }, "Choose a different file")));
+      } else if (u.state !== "done") {
+        const bar = place.querySelector(".sending"), share = u.done / u.size * 100;
+        if (bar) { bar.querySelector("i").style.width = share + "%"; bar.querySelector(".meter").setAttribute("aria-valuenow", Math.round(share)); bar.querySelector("p").textContent = uploadText(u); return; }
+        place.replaceChildren(h("div", { class: "picked sending", style: "display:grid" }, h("b", {}, `Uploading ${u.name}`),
+          h("div", { class: "meter", role: "progressbar", "aria-label": "Upload", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": Math.round(share) }, h("i", { style: `width:${share}%` })), h("p", { class: "quiet small" }, uploadText(u)),
+          h("p", { class: "small" }, "You can carry on setting up the run, or look around the app. Keep this tab open and the laptop awake until it's done."), h("button", { class: "link danger", type: "button", style: "justify-self:start", onclick: async () => { if (await mayStopUpload()) { stopUpload(); picker(); } } }, "Stop the upload")));
+      }
+    }
+    showUpload = picker;
+    picker();
+    return [heading("Which simulation?"), place, field("Name this run", name, "Something you'll recognize later.", "name"), end("Next", false)];
+  }
+
+  // ---------------------------------------------------------------- step 2
+  function whatToRun() {
+    const choice = (kind) => h("label", { class: "choice" }, h("input", { type: "radio", name: "kind", checked: spec.kind === kind, onchange: () => {
+      if (kind === "rbv" && !spec.stages.length) spec.stages = stages.map((x) => [...x]);
+      if (kind === "rbv" && !spec.rows.length) { const [a, ...b] = rbv_table.trim().split(/\r?\n/).map((l) => l.split(",").slice(1)); spec.columns = a; spec.rows = b; }
+      if (kind === "sweep" && !spec.columns.length) { spec.columns = ["alpha"]; spec.rows = [["0"], ["4"], ["8"]]; }
+      set("kind", kind, true); form.querySelector("input[name=kind]:checked")?.focus();
+    } }), h("span", {}, h("b", {}, KINDS[kind][0]), h("small", {}, KINDS[kind][1])));
+    const more = ["rbv", "continuation", "mesh"];
+    const parts = [heading("What should it run?"), h("fieldset", {}, h("legend", { class: "sr" }, "Kind of run"), h("div", { class: "choices" }, choice("single"), choice("sweep")),
+      h("details", { open: more.includes(spec.kind) }, h("summary", {}, "More kinds of run"), h("div", { class: "choices" }, more.map(choice))))];
+    if (["single", "sweep"].includes(spec.kind)) parts.push(
+      h("div", { class: "grid" }, field("Iterations", num("iterations", { min: 1, step: 1 }), "How long the solver runs. 1,000 is a common start.", "iterations")),
+      tick("mesh", "Build the mesh first", "Turn this off if the file is already meshed."));
+    if (table()) parts.push(caseTable());
+    if (spec.kind === "rbv") parts.push(stageTable());
+    if (spec.kind === "continuation") parts.push(h("div", { class: "grid" }, field("Angle parameter", text("beta_name"), "Its exact name in the .sim.", "beta_name"), field("First angle", num("beta_start"), "Leave empty to start where the file is.", "beta_start"), field("Last angle", num("beta_end"), null, "beta_end"), field("Step", num("beta_step"), null, "beta_step"),
+      field("Fewest iterations per angle", num("beta_min"), null, "beta_min"), field("Most iterations per angle", num("beta_max"), null, "beta_max")),
+      tick("beta_fixed", "Always run the most iterations", "Otherwise it moves on when the forces settle."), tick("beta_keep", "Keep a solved file for every angle", "Often 2 to 6 GB each."),
+      h("details", { open: !!spec.outer_name }, h("summary", {}, "Sweep a second parameter"), h("div", { class: "grid" }, field("Second parameter", text("outer_name", { placeholder: "Alpha" }), null, "outer_name"), field("Start", num("outer_start"), null, "outer_start"), field("End", num("outer_end"), null, "outer_end"), field("Step", num("outer_step"), null, "outer_step"))));
+    return [...parts, end("Next")];
+  }
+
+  function caseTable() {
+    const box = h("div", { class: "stack", "data-field": "rows" });
+    const paste = (text) => {
+      const lines = text.trim().split(/\r?\n/).map((l) => l.split(/\t|,/).map((c) => c.trim())).filter((l) => l.some(Boolean));
+      if (!lines.length) return;
+      const titled = lines[0].some((c) => c && !Number.isFinite(Number(c)));
+      let columns = titled ? lines.shift() : spec.columns.concat(Array(Math.max(0, lines[0].length - spec.columns.length)).fill(""));
+      const id = titled ? columns.findIndex((c) => /^id$/i.test(c)) : -1, trim = (r) => id < 0 ? r : r.filter((_, i) => i !== id);
+      spec.columns = trim(columns); spec.rows = lines.map(trim).slice(0, 500); keep(); summary(); redraw();
+    };
+    const redraw = () => {
+      const grid = h("table", { class: "cases", onpaste: (e) => { const t = e.clipboardData.getData("text"); if (/[\t\n]/.test(t.trim())) { e.preventDefault(); paste(t); } } },
+        h("thead", {}, h("tr", {}, h("th", { class: "n" }, "Case"), spec.columns.map((c, i) => h("th", {}, h("input", { value: c, "aria-label": `Parameter ${i + 1} name`, placeholder: "alpha", spellcheck: "false", style: `min-width:${Math.max(9, c.length + 4)}ch`, oninput: (e) => { spec.columns[i] = e.target.value; keep(); } }))), h("th", {}, h("button", { type: "button", onclick: () => { spec.columns.push(""); spec.rows.forEach((r) => r.push("")); keep(); redraw(); box.querySelectorAll("th input")[spec.columns.length - 1].focus(); } }, "Add parameter")))),
+        h("tbody", {}, spec.rows.map((row, r) => h("tr", {}, h("td", { class: "n" }, r), spec.columns.map((c, i) => h("td", {}, h("input", { value: row[i] ?? "", inputmode: "decimal", "aria-label": `Case ${r}, ${c || "parameter " + (i + 1)}`, oninput: (e) => { row[i] = e.target.value; keep(); } }))), h("td", {}, h("button", { type: "button", "aria-label": `Remove case ${r}`, onclick: () => { spec.rows.splice(r, 1); keep(); summary(); redraw(); } }, "Remove"))))));
+      const csv = h("input", { type: "file", accept: ".csv,text/csv", class: "sr", tabindex: "-1", onchange: async () => csv.files[0] && paste(await csv.files[0].text()) });
+      box.replaceChildren(h("div", {}, h("h2", {}, "Cases"), h("p", { class: "quiet" }, "One row per case. Column names must match the global parameters in your .sim, including capital letters. You can paste straight from a spreadsheet.")), h("div", { class: "scroll", style: "max-height:420px;overflow:auto" }, grid),
+        h("div", { class: "row" }, h("button", { type: "button", onclick: () => { spec.rows.push([...(spec.rows.at(-1) || spec.columns.map(() => ""))]); keep(); summary(); redraw(); box.querySelector("tbody tr:last-child input")?.focus(); } }, "Add a case"), h("button", { class: "link", type: "button", onclick: ranges }, "Build from ranges"), h("button", { class: "link", type: "button", onclick: () => csv.click() }, "Open a CSV file"), csv, spec.columns.length > 1 && h("button", { class: "link", type: "button", onclick: () => { spec.columns.pop(); spec.rows.forEach((r) => r.length = spec.columns.length); keep(); redraw(); } }, "Remove last parameter")));
+    };
+    async function ranges() {
+      const made = await ask("Build cases from ranges", (close) => {
+        const area = h("textarea", { rows: 4, placeholder: "alpha = -4 to 20 by 4\nbeta = 0, -7" }), trouble = h("p", { class: "problem", role: "alert" });
+        return [h("p", {}, "One parameter per line. You get a case for every combination."), field("Ranges", area, "Write a range as \u201c-4 to 20 by 4\u201d, or list the values with commas."), trouble,
+          h("div", { class: "row" }, h("button", { class: "primary", type: "button", onclick: () => { try { close(combine(area.value)); } catch (e) { trouble.textContent = e.message; } } }, "Make the cases"), h("button", { type: "button", onclick: () => close() }, "Cancel"))];
+      });
+      if (made) { spec.columns = made.columns; spec.rows = made.rows; keep(); summary(); redraw(); }
+    }
+    redraw();
+    return box;
+  }
+
+  function stageTable() {
+    const box = h("div", { class: "stack", "data-field": "stages" }), redraw = () => box.replaceChildren(h("div", {}, h("h2", {}, "Angle stages"), h("p", { class: "quiet" }, "Each stage starts from the one before. These angles replace the alpha column above. QCR is a turbulence option that suits high angles.")), h("div", { class: "scroll" }, h("table", { class: "cases", style: "width:auto" }, h("thead", {}, h("tr", {}, ["Stage", "Angle (degrees)", "Iterations", "QCR", ""].map((t) => h("th", { style: "padding:8px 12px" }, t)))),
+      h("tbody", {}, spec.stages.map((row, r) => h("tr", {}, h("td", { class: "n" }, r + 1), [0, 1].map((i) => h("td", {}, h("input", { type: "number", step: "any", value: String(row[i]), "aria-label": `Stage ${r + 1} ${i ? "iterations" : "angle"}`, oninput: (e) => { row[i] = Number(e.target.value); keep(); summary(); } }))), h("td", { style: "padding:0 16px" }, h("input", { type: "checkbox", checked: row[2], "aria-label": `Stage ${r + 1} QCR`, onchange: (e) => { row[2] = e.target.checked; keep(); } })), h("td", {}, spec.stages.length > 1 && h("button", { type: "button", "aria-label": `Remove stage ${r + 1}`, onclick: () => { spec.stages.splice(r, 1); keep(); summary(); redraw(); } }, "Remove"))))))),
+      h("button", { type: "button", onclick: () => { const last = spec.stages.at(-1); spec.stages.push([last[0] + 5, last[1], last[2]]); keep(); summary(); redraw(); } }, "Add a stage"));
+    redraw();
+    return box;
+  }
+
+  // ---------------------------------------------------------------- step 3
+  let list, submitButton, trouble;
+  function review() {
+    list = h("ul", { class: "checks", "aria-live": "polite" }); trouble = h("div", {});
+    const again = () => { clearTimeout(checking); checking = setTimeout(check, 500); };
+    const queue = (value, title, help) => h("label", { class: "choice" }, h("input", { type: "radio", name: "queue", checked: spec.queue === value, onchange: () => { paid = false; set("queue", value); charge.hidden = value !== "inferno"; agree.checked = false; ready(); again(); } }), h("span", {}, h("b", {}, title), h("small", {}, help)));
+    const agree = h("input", { type: "checkbox", onchange: (e) => { paid = e.target.checked; ready(); } });
+    const charge = h("label", { class: "choice notice", hidden: spec.queue !== "inferno" }, agree, h("span", {}, h("b", {}, `Yes, charge the team's account (${spec.account})`), h("small", {}, "Ask your team lead first if you're not sure.")));
+    submitButton = h("button", { class: "primary" });
+    const nameButton = () => { submitButton.textContent = testing() ? "Submit 1 test case" : cases() > 1 ? `Submit all ${cases()} cases` : "Submit to PACE"; };
+    nameButton();
+    const expert = h("details", { open: !!saved?.advanced }, h("summary", {}, "Advanced settings"), h("div", { class: "stack" },
+      h("div", { class: "grid" }, field("Cores per computer", num("cores"), null, "cores"), field("Memory per core (MB)", num("memory"), "7,500 fits a standard computer with 24 cores.", "memory"), field("Computers", num("nodes"), null, "nodes"), table() && field("Cases at once", num("at_once"), null, "at_once"), field("Account", text("account"), null, "account"), field("STAR-CCM+ version", text("module"), null, "module")),
+      ["single", "sweep", "continuation"].includes(spec.kind) && h("div", { class: "grid" }, field("CFL number", h("select", { onchange: (e) => { set("cfl", e.target.value); again(); } }, [["file", "Use what's in the file"], ...(spec.kind === "continuation" ? [] : [["ramp", "Ramp up slowly"]]), ["fixed", "Fixed value"]].map(([v, t]) => h("option", { value: v, selected: spec.cfl === v }, t))), "Ramping up is steadier if a case becomes unstable.", "cfl"), field("CFL value", num("cfl_value"), null, "cfl_value"), spec.kind !== "continuation" && field("Ramp over (iterations)", num("cfl_ramp"), null, "cfl_ramp")),
+      ["single", "sweep"].includes(spec.kind) && [tick("save_plots", "Save plot pictures"), h("div", { class: "grid" }, field("Only these plots", h("textarea", { rows: 3, oninput: (e) => set("plots", e.target.value) }, spec.plots), "One name per line. Empty saves them all.", "plots"), field("Only these reports", h("textarea", { rows: 3, oninput: (e) => set("reports", e.target.value) }, spec.reports), "One name per line. Empty saves them all.", "reports")), tick("scene_macro", "Also run my hardcopyPlots.java", "For scene pictures. The file must be in your scratch folder.")],
+      h("div", { class: "row" }, h("button", { class: "link", type: "button", onclick: preview }, "Read the files this sends"), h("button", { class: "link", type: "button", onclick: savePreset }, "Save these settings as a team preset"))));
+    expert.addEventListener("input", again);
+    check();
+    return [heading("Check and submit"),
+      spec.kind === "sweep" && spec.rows.length > 1 && h("fieldset", {}, h("legend", {}, "How many cases?"), [[true, "Only the first case, as a test", `Best for a new model. If it works, one click runs all ${spec.rows.length}.`], [false, `All ${spec.rows.length} cases`, "For a model you've already run this way."]].map(([v, t, n]) => h("label", { class: "choice" }, h("input", { type: "radio", name: "test", checked: testOnly === v, onchange: () => { testOnly = v; keep(); summary(); nameButton(); again(); } }), h("span", {}, h("b", {}, t), h("small", {}, n))))),
+      h("fieldset", {}, h("legend", {}, "Queue"), h("div", { class: "choices" }, queue("embers", "Free", "PACE can interrupt the run to make room for paid work. It then continues by itself from its last save point."), queue("inferno", "Paid", "PACE doesn't interrupt it. The cost goes to the team's account.")), charge),
+      h("div", { class: "grid" }, field("Time limit (hours)", num("hours", { onchange: again }), "If it needs longer, it continues in a new job.", "hours"), field("Email me at", text("email", { type: "email", onchange: again }), "PACE writes when the run ends.", "email")),
+      expert, h("div", {}, h("h2", { style: "margin-bottom:10px" }, "Checks"), list), trouble,
+      h("div", { class: "steps-end" }, submitButton, h("button", { type: "button", onclick: () => go(1) }, "Back"))];
+  }
+  const testing = () => spec.kind === "sweep" && testOnly && spec.rows.length > 1;
+  const payload = () => ({ ...spec, rows: testing() ? spec.rows.slice(0, 1) : spec.rows, planned: testing() ? spec.rows : [] });
+  function ready() { submitButton.disabled = !checked || checked.some((i) => i.state === "stop") || (spec.queue === "inferno" && !paid); }
+  let round = 0;
+  async function check() {
+    const mine = ++round;
+    checked = null; ready(); clearFields(form);
+    list.replaceChildren(h("li", {}, icon("wait"), h("span", {}, "Asking PACE. This takes a few seconds.")));
+    try {
+      const { items } = await api("/check", payload());
+      if (mine !== round) return;
+      checked = items;
+      list.replaceChildren(...items.map((i) => h("li", { class: i.state }, icon(i.state), h("div", {}, h("b", {}, i.title), i.text && h("p", { class: "quiet" }, i.text)))));
+    } catch (problem) {
+      if (mine !== round || problem.code === "signed_out") return;
+      list.replaceChildren(h("li", { class: "stop" }, icon("stop"), h("div", {}, h("b", {}, problem.message), problem.help && h("p", { class: "quiet" }, problem.help), problem.code !== "field" && h("button", { class: "link", type: "button", onclick: check }, "Check again"))));
+      if (problem.code === "field") markQuietly(problem);
+    }
+    ready();
+  }
+  const markQuietly = (problem) => form.querySelector(`[data-field="${CSS.escape(problem.detail)}"]`)?.setAttribute("aria-invalid", "true");
+  async function submit() {
+    if (submitButton.disabled) return;
+    const result = await working(submitButton, trouble, () => api("/runs", { ...payload(), paid_ok: paid }).catch((p) => { if (!(p.code === "field" && markField(form, p))) throw p; }));
+    if (!result) return;
+    sessionStorage.removeItem("pace-draft");
+    location.hash = `#/runs/${result.run}`;
+  }
+  async function preview() {
+    let files;
+    try { ({ files } = await api("/preview", payload())); } catch (problem) { trouble.replaceChildren(problemBox(problem)); return; }
+    await ask("Files this run sends", (close) => {
+      const body = h("div", { class: "lines", tabindex: "0" }, files[0].text), pick = h("select", { "aria-label": "File", onchange: () => { body.textContent = files[pick.selectedIndex].text; body.scrollTop = 0; } }, files.map((f) => h("option", {}, f.name)));
+      return [pick, body, h("button", { type: "button", onclick: () => close() }, "Close")];
+    }, { wide: true });
+  }
+  async function savePreset() {
+    const done = await ask("Save as a team preset", (close) => {
+      const name = h("input", { maxlength: 60 }), about = h("input", { maxlength: 200 }), where = h("div", {}), button = h("button", { class: "primary" }, "Save the preset");
+      const box = h("form", { class: "stack", onsubmit: async (e) => {
+        e.preventDefault();
+        const post = (replace) => api("/presets", { name: name.value, description: about.value, spec, replace });
+        const r = await working(button, where, () => post(false).catch(async (p) => { if (p.code === "field" && markField(box, p)) return undefined; if (p.code === "exists" && await confirm(p.message, "Replacing it changes it for everyone once you share it.", "Replace it")) return post(true); if (p.code !== "exists") throw p; }));
+        if (r) close(true);
+      } }, h("p", {}, "It keeps the settings and the case table, not your file, name or email."), field("Preset name", name, null, "preset_name"), field("What it's for", about), where, h("div", { class: "row" }, button, h("button", { type: "button", onclick: () => close() }, "Cancel")));
+      return box;
+    });
+    if (done) trouble.replaceChildren(h("div", { class: "notice calm", role: "status" }, h("h3", {}, "Preset saved"), h("p", {}, "To share it, commit the presets folder to GitHub.")));
+  }
+
+  draw();
+  claim(id);
+  if (landed()) { take(); draw(); }          // it finished while another page was open
+  return () => { unhook(); clearTimeout(checking); round++; document.body.classList.remove("on-new"); claim(null); };
+}
+
+/** "alpha = -4 to 20 by 4" lines -> every combination. */
+export function combine(text) {
+  const axes = text.split(/\r?\n/).filter((l) => l.trim()).map((line) => {
+    const m = line.match(/^\s*([^=:]+?)\s*[=:]\s*(.+?)\s*$/);
+    if (!m) throw new Error(`Write \u201c${line.trim()}\u201d as a name, an equals sign, then values`);
+    const range = m[2].match(/^(-?[\d.]+)\s*to\s*(-?[\d.]+)\s*by\s*([\d.]+)$/i);
+    let values;
+    if (range) {
+      const [a, b, by] = range.slice(1).map(Number);
+      if (!(by > 0) || b < a) throw new Error(`The range for ${m[1]} needs to go up by a positive step`);
+      values = Array.from({ length: Math.floor((b - a) / by + 1e-9) + 1 }, (_, i) => String(+(a + i * by).toPrecision(12)));
+    } else values = m[2].split(/[,\s]+/).filter(Boolean);
+    if (!values.length || values.some((v) => !Number.isFinite(Number(v)))) throw new Error(`${m[1]} has a value that isn't a number`);
+    return [m[1], values];
+  });
+  if (!axes.length) throw new Error("Write at least one parameter");
+  if (axes.reduce((n, [, v]) => n * v.length, 1) > 500) throw new Error("That makes more than 500 cases. Use fewer values.");
+  let rows = [[]];
+  for (const [, values] of axes) rows = rows.flatMap((r) => values.map((v) => [...r, v]));
+  return { columns: axes.map(([n]) => n), rows };
+}

@@ -1,0 +1,9 @@
+{
+  "name": "First simulation",
+  "description": "One .sim file from start to finish: mesh it, run 1,000 iterations, save the result. Free queue.",
+  "spec": {
+    "kind": "single",
+    "iterations": 1000,
+    "mesh": true
+  }
+}

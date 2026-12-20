@@ -14,3 +14,7 @@ __pycache__/
 # Simulation files are far too large for git
 *.sim
 *.sim~
+
+# Review pictures and other working files from the design tools
+.impeccable/review/
+.impeccable/mocks/

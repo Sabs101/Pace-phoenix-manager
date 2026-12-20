@@ -1,0 +1,44 @@
+{
+  "name": "RBV landing",
+  "description": "Akash's staged run: mesh once, then 10, 15 and 20 degrees in one go.",
+  "spec": {
+    "kind": "rbv",
+    "hours": 7,
+    "memory": 7500,
+    "columns": [
+      "alpha",
+      "density",
+      "dynamicViscosity",
+      "airSpeed",
+      "speedOfSound",
+      "beta"
+    ],
+    "rows": [
+      [
+        "0",
+        "1.225",
+        "1.79E-05",
+        "20.1168",
+        "340.3",
+        "0"
+      ]
+    ],
+    "stages": [
+      [
+        10,
+        1000,
+        false
+      ],
+      [
+        15,
+        500,
+        false
+      ],
+      [
+        20,
+        1500,
+        true
+      ]
+    ]
+  }
+}

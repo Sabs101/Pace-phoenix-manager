@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pace</title>
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the page</a>
+<div id="practice" class="practice" hidden>Practice mode. Nothing here reaches the real PACE.</div>
+<header id="top" class="top" hidden>
+  <a class="brand" href="#/runs">Pace</a>
+  <nav aria-label="Main">
+    <a href="#/runs">Runs</a>
+    <a href="#/files">PACE files</a>
+    <a href="#/presets">Team presets</a>
+    <a href="#/settings">Settings</a>
+  </nav>
+  <a class="button primary" href="#/new">New run</a>
+</header>
+<main id="main" tabindex="-1"></main>
+<section id="saves" class="saves" aria-label="Saving to your laptop" hidden></section>
+<div id="announce" class="sr" role="status" aria-live="polite"></div>
+<script type="module" src="/static/app.js"></script>
+<noscript>Pace needs JavaScript turned on in your browser.</noscript>
+</body>
+</html>
