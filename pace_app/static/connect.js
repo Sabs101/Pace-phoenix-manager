@@ -1,4 +1,4 @@
-// Signing in: is the VPN on, who are you, and the Duo step.
+// Signing in: is the VPN on, and who are you. PACE asks for the GT password alone; the VPN already did Duo.
 import { api, clearFields, field, h, icon, markField, problemBox, repeat } from "./lib.js";
 import { pathLine } from "./drawing.js";
 
@@ -7,17 +7,13 @@ export function connectView(main, app) {
   const vpn = h("div", { class: "vpn", role: "status" });
   const username = h("input", { autocomplete: "username", value: state.username, placeholder: "gburdell3", autocapitalize: "none", spellcheck: "false" });
   const password = h("input", { type: "password", autocomplete: "current-password" });
-  const code = h("input", { inputmode: "numeric", autocomplete: "one-time-code", placeholder: "123456" });
-  const codeField = h("div", { hidden: true }, field("Duo code", code, "Open the Duo app on your phone to see it.", "duo"));
+  const PASSWORD_HELP = "Used once to sign in to PACE. It isn't saved.";
+  const OLD_APP_SUFFIX = /,\s*(\d{1,2}|\d{6,}|push|phone|sms)\s*$/i;   // the old app told people to type "password,1"
   const trouble = h("div", {});
   const button = h("button", { class: "primary" }, "Sign in");
   const waiting = h("p", { class: "quiet", role: "status" });
-  let duo = "push", reachable = false, said = "", attempt = null;
+  let reachable = false, said = "", attempt = null;
   const cancel = h("button", { type: "button", hidden: true, onclick: () => attempt?.abort() }, "Cancel");
-
-  const pick = (value, title, text) => h("label", { class: "choice" },
-    h("input", { type: "radio", name: "duo", value, checked: value === duo, onchange: () => { duo = value; codeField.hidden = value !== "code"; if (value === "code") code.focus(); } }),
-    h("span", {}, h("b", {}, title), h("small", {}, text)));
 
   async function look() {
     if (reachable) return;
@@ -38,19 +34,19 @@ export function connectView(main, app) {
     trouble.replaceChildren();
     button.disabled = true;
     button.classList.add("busy");
-    waiting.textContent = duo === "push" ? "Check your phone and approve the Duo prompt within a minute." : "Signing in.";
+    waiting.textContent = "Signing in.";
     attempt = new AbortController();
     cancel.hidden = false;
     try {
-      await api("/connect", { username: username.value, password: password.value, duo: duo === "push" ? "push" : code.value, ...extra }, { signal: attempt.signal });
-      password.value = code.value = "";
+      await api("/connect", { username: username.value, password: password.value, ...extra }, { signal: attempt.signal });
+      password.value = "";
       app.message = null;
       await app.refresh();
     } catch (problem) {
       if (problem.name === "AbortError") return;
       const trust = problem.code === "host_changed" && h("button", { type: "button", onclick: () => submit(null, { trust_new_identity: true }) }, "Trust the new identity");
       if (!(problem.code === "field" && markField(form, problem))) trouble.replaceChildren(problemBox(problem, ...[trust].filter(Boolean)));
-      if (problem.code === "auth") { code.value = ""; password.select(); }
+      if (problem.code === "auth") password.select();
       if (problem.code === "unreachable") { reachable = false; said = ""; look(); }
     } finally {
       button.disabled = false;
@@ -60,13 +56,21 @@ export function connectView(main, app) {
     }
   }
 
+  const passwordField = field("GT password", password, PASSWORD_HELP, "password");
+  const passwordNote = passwordField.querySelector("small");
+  passwordNote.setAttribute("aria-live", "polite");
+  password.addEventListener("input", () => {
+    const old = OLD_APP_SUFFIX.test(password.value);
+    passwordNote.textContent = old ? "Type only your password, with no “,1” or Duo code on the end. PACE doesn't ask for Duo." : PASSWORD_HELP;
+    passwordNote.classList.toggle("caution", old);
+  });
+
   const form = h("form", { class: "stack", onsubmit: submit },
     vpn,
     app.message && h("div", { class: "notice calm" }, h("h3", {}, app.message.message), h("p", {}, app.message.help)),
     field("GT username", username, null, "username"),
-    field("GT password", password, "Used once to sign in to PACE. It isn't saved.", "password"),
-    h("fieldset", {}, h("legend", {}, "Duo"), pick("push", "Send a prompt to my phone", "Approve it when it appears."), pick("code", "I'll type a code", "From the Duo app.")),
-    codeField, trouble, button, waiting, cancel);
+    passwordField,
+    trouble, button, waiting, cancel);
 
   vpn.append(icon("wait"), h("b", {}, "Looking for PACE"));
   main.replaceChildren(h("div", { class: "door" },

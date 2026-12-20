@@ -42,12 +42,12 @@ class PracticeTests(unittest.TestCase):
         cls.cluster = cls.sign_in()
 
     @classmethod
-    def sign_in(cls, password="practice", duo="push"):
+    def sign_in(cls, password="practice"):
         deadline = time.monotonic() + 10
         while True:
             c = Cluster("student", "127.0.0.1", cls.port, cls.root / "known_hosts")
             try:
-                return c.connect(password, duo)
+                return c.connect(password)
             except PaceError as exc:
                 if exc.code != "unreachable" or time.monotonic() > deadline:
                     raise
@@ -90,9 +90,25 @@ class PracticeTests(unittest.TestCase):
             self.sign_in("wrong")
         self.assertEqual(caught.exception.code, "auth")
         with self.assertRaises(PaceError) as caught:
+            self.sign_in("practice,1")                         # the old app's habit: Duo part typed into the password
+        self.assertEqual(caught.exception.code, "auth")
+        self.assertIn("leave that off", caught.exception.help)
+        with self.assertRaises(PaceError) as caught:
             Cluster("student", "127.0.0.1", free_port(), self.root / "known_hosts").connect("practice")
         self.assertEqual(caught.exception.code, "unreachable")
         self.assertIn("VPN", caught.exception.help)
+
+    def test_missing_home_folder_is_explained(self):
+        c = Cluster("student", "127.0.0.1", self.port, self.root / "known_hosts")
+        c.run = lambda command: ("no home: /storage/home/hcodaman1/student\n\n", "", 0)   # what PACE gives a half-made account
+        with self.assertRaises(PaceError) as caught:
+            c._find_scratch()
+        self.assertEqual(caught.exception.title, "Your PACE account isn't fully set up yet")
+        self.assertIn("pace-support@oit.gatech.edu", caught.exception.help)
+        c.run = lambda command: ("\n", "", 0)                                                # home exists, scratch doesn't
+        with self.assertRaises(PaceError) as caught:
+            c._find_scratch()
+        self.assertEqual(caught.exception.title, "Couldn't find your scratch folder on PACE")
 
     def test_a_changed_server_identity_is_refused(self):
         import paramiko

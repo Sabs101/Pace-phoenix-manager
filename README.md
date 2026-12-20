@@ -21,7 +21,7 @@ You need to be on campus or on the **GT VPN** (GlobalProtect).
 
 ## Use it
 
-1. **Connect.** Sign in with your GT username, password and Duo. Nothing you type there is saved.
+1. **Connect.** Sign in with your GT username and password. PACE doesn't ask for Duo, because the VPN already did. Nothing you type there is saved.
 2. **New run.** Choose a `.sim` file, then one simulation or a sweep of many cases. Pace checks everything with PACE before it submits.
 3. **Runs.** See the stage, time left, latest log lines, and residual and force plots. You can close Pace; runs keep going.
 4. **Save to my laptop.** Pick a folder. If the copy stops part way, it carries on from where it left off.

@@ -162,6 +162,7 @@ tbody tr:hover td { background: var(--wash); }
 .field { display: grid; gap: 6px; max-width: 460px; }
 .field > label, legend { font-weight: 700; }
 .field small, .choice small { color: var(--ink-2); font-size: 14px; line-height: 1.45; font-weight: 400; }
+.field small.caution { color: var(--red-deep); font-weight: 600; }
 input:not([type=checkbox], [type=radio], [type=file]), select, textarea { width: 100%; min-height: 46px; padding: 10px 12px; border: 1px solid var(--ink-3); border-radius: 0; background: var(--paper); color: var(--ink); font: 16px/1.4 var(--face); caret-color: var(--red); }
 input::placeholder, textarea::placeholder { color: var(--ink-3); }
 input:hover, select:hover, textarea:hover { border-color: var(--ink); }

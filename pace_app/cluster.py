@@ -1,8 +1,9 @@
 """The SSH connection to PACE: signing in, running commands, moving files.
 
-Nothing here saves a password or Duo code. They are used once, to sign in.
+Nothing here saves a password. It is used once, to sign in.
 """
 import contextlib
+import re
 import shlex
 import socket
 import threading
@@ -12,6 +13,8 @@ from pathlib import Path
 import paramiko
 
 DEFAULT_HOST = "login-phoenix.pace.gatech.edu"
+# PACE asks for the password alone; Duo is not part of it. The old app told people to type "password,1".
+OLD_APP_SUFFIX = re.compile(r",\s*(\d{1,2}|\d{6,}|push|phone|sms)\s*$", re.IGNORECASE)
 
 
 class PaceError(Exception):
@@ -70,18 +73,16 @@ class Cluster:
                 "On campus you don't need the VPN; check your Wi-Fi instead.",
                 code="unreachable", detail=str(exc)) from exc
 
-    def connect(self, password, duo="push"):
-        """duo is "push" for a phone prompt, or the code from the Duo app."""
+    def connect(self, password):
+        """Sign in with the GT password. PACE has no Duo step: the VPN already asked for Duo."""
         self.check_reachable()
         client = paramiko.SSHClient()
         if self.known_hosts.is_file():
             client.load_host_keys(str(self.known_hosts))
         client.set_missing_host_key_policy(_RememberFirstKey(self.known_hosts))
-        factor = "1" if duo == "push" else duo.strip().replace(" ", "")
-        began = time.monotonic()
         try:
-            client.connect(self.host, port=self.port, username=self.username, password=f"{password},{factor}",
-                           timeout=15, banner_timeout=30, auth_timeout=120, look_for_keys=False, allow_agent=False)
+            client.connect(self.host, port=self.port, username=self.username, password=password,
+                           timeout=15, banner_timeout=30, auth_timeout=30, look_for_keys=False, allow_agent=False)
         except paramiko.BadHostKeyException as exc:
             raise PaceError(
                 "PACE's server identity has changed",
@@ -89,21 +90,24 @@ class Cluster:
                 "PACE. Check pace.gatech.edu for a maintenance notice before you trust the new identity.",
                 code="host_changed", detail=f"New identity: {exc.key.fingerprint}") from exc
         except paramiko.AuthenticationException as exc:
-            # PACE gives one answer for everything. A wrong password is refused at once; an ignored prompt takes much longer.
-            if duo == "push" and time.monotonic() - began > 25:
-                raise PaceError("The Duo prompt wasn't approved in time",
-                                "Have your phone ready, then sign in again to get a new prompt. You can also type a code from the Duo app.",
-                                code="duo", detail=str(exc)) from exc
+            if OLD_APP_SUFFIX.search(password):
+                raise PaceError("PACE didn't accept the sign-in",
+                                "Your password ends in a comma part, like “,1”. PACE wants only your password, "
+                                "so leave that off.", code="auth", detail=str(exc)) from exc
             raise PaceError(
                 "PACE didn't accept the sign-in",
-                "Check your username and password" + (", and that you approved the Duo prompt. " if duo == "push" else ", and use a fresh Duo code. ") +
+                "Check your username and password: the same ones you use for other GT sites. "
                 "New to PACE? You need a PACE account first; ask your team lead.", code="auth", detail=str(exc)) from exc
         except (paramiko.SSHException, OSError, EOFError) as exc:
             raise PaceError("The connection to PACE dropped while signing in", "Wait a moment and try again.",
                             code="dropped", detail=str(exc)) from exc
         client.get_transport().set_keepalive(30)
         self.client = client
-        self.scratch = self._find_scratch()
+        try:
+            self.scratch = self._find_scratch()
+        except Exception:
+            self.close()                                         # signed in, but there's nowhere to work
+            raise
         return self
 
     def forget_identity(self):
@@ -164,10 +168,16 @@ class Cluster:
         return out.decode("utf-8", "replace"), errors, status
 
     def _find_scratch(self):
-        out, _, _ = self.run('p=$(readlink -f "$HOME/scratch" 2>/dev/null); '
+        out, _, _ = self.run('[ -d "$HOME" ] || echo "no home: $HOME"; p=$(readlink -f "$HOME/scratch" 2>/dev/null); '
                              '[ -d "$p" ] || p=$(ls -d /storage/scratch1/*/"$USER" 2>/dev/null | head -n 1); echo "$p"')
         lines = [l.strip() for l in out.splitlines() if l.strip()]
         if not lines or not lines[-1].startswith("/"):
+            home = next((l[len("no home: "):] for l in lines if l.startswith("no home: ")), "")
+            if home:
+                raise PaceError("Your PACE account isn't fully set up yet",
+                                "PACE let you sign in, but your home folder doesn't exist, so there's nowhere to put runs. "
+                                "Email pace-support@oit.gatech.edu with your GT username and ask them to finish setting up "
+                                "your account.", code="no_scratch", detail=f"Missing folder: {home}")
             raise PaceError("Couldn't find your scratch folder on PACE",
                             "Your PACE account may still be getting set up. Email pace-support@oit.gatech.edu.",
                             code="no_scratch")

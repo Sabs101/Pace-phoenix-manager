@@ -37,7 +37,7 @@ class ServerTests(unittest.TestCase):
         assert status == 303
         while cls.ask("POST", "/api/reachable", {})[0] != 200:
             time.sleep(0.1)
-        status, _, data = cls.ask("POST", "/api/connect", {"username": "student", "password": "practice", "duo": "123456"})
+        status, _, data = cls.ask("POST", "/api/connect", {"username": "student", "password": "practice"})
         assert status == 200, data
 
     @classmethod

@@ -59,7 +59,7 @@ class App:
         self.quit = lambda: None
         self.saved_lock = threading.Lock()
 
-    # ---- saved settings (never a password or Duo code) ----
+    # ---- saved settings (never a password) ----
     @property
     def settings_file(self):
         return self.data / ("settings-practice.json" if self.practice else "settings.json")
@@ -168,13 +168,10 @@ def connect(app, s, request, body):
         raise PaceError("Enter your GT username", "It looks like gburdell3, not your email address.", code="field", detail="username")
     if not password:
         raise PaceError("Enter your GT password", code="field", detail="password")
-    duo = str(body.get("duo") or "push")
-    if duo != "push" and not re.fullmatch(r"[0-9 ]{6,12}", duo):
-        raise PaceError("Enter the number from your Duo app", "Or choose the phone prompt instead.", code="field", detail="duo")
     cluster = _cluster(app, body)
     if body.get("trust_new_identity") is True:
         cluster.forget_identity()
-    cluster.connect(password, duo)
+    cluster.connect(password)
     old, s.cluster = s.cluster, cluster
     s.logs.clear(), s.status.clear()
     if old:

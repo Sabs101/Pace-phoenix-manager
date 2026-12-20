@@ -171,8 +171,7 @@ class Server(paramiko.ServerInterface):
         self.world, self.user = world, ""
 
     def check_auth_password(self, username, password):
-        base, _, factor = password.rpartition(",")
-        if base == PASSWORD and factor and factor != "000000":
+        if password == PASSWORD:                                # like PACE: the password alone, no Duo
             self.user = username
             return paramiko.AUTH_SUCCESSFUL
         return paramiko.AUTH_FAILED
