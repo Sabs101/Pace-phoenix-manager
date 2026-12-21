@@ -41,9 +41,9 @@ export function pathLine(stages, at, end = "live", labels, home = 0) {
     if (end === "home") {
       const back = home >= 1 ? length : along(bend + home * (w - 14 - bend)), here = gone.getPointAtLength(back);
       svg.append(s("path", { d, fill: "none", stroke: "var(--blue)", "stroke-width": 14, "stroke-dasharray": `0 ${reached} ${back - reached} ${length}` }));
-      if (home < 1) svg.append(s("circle", { cx: here.x, cy: here.y, r: 14, fill: "#fff", stroke: "var(--blue)", "stroke-width": 8 }));
+      if (home < 1) svg.append(s("circle", { cx: here.x, cy: here.y, r: 14, fill: "var(--paper)", stroke: "var(--blue)", "stroke-width": 8 }));
     }
-    if (end === "live") svg.append(s("circle", { cx: point.x, cy: point.y, r: 14, fill: "#fff", stroke: "var(--red)", "stroke-width": 8 }));
+    if (end === "live") svg.append(s("circle", { cx: point.x, cy: point.y, r: 14, fill: "var(--paper)", stroke: "var(--red)", "stroke-width": 8 }));
     if (end === "halt") svg.append(s("circle", { cx: point.x, cy: point.y, r: 17, fill: "var(--ink)" }), s("path", { d: `M${point.x - 4} ${point.y - 7}v14M${point.x + 4} ${point.y - 7}v14`, stroke: "#fff", "stroke-width": 4 }));
     if (end === "fail") svg.append(s("circle", { cx: point.x, cy: point.y, r: 17, fill: "var(--ink)" }), s("path", { d: `M${point.x - 6} ${point.y - 6}l12 12M${point.x + 6} ${point.y - 6}l-12 12`, stroke: "#fff", "stroke-width": 4 }));
   };
@@ -52,7 +52,10 @@ export function pathLine(stages, at, end = "live", labels, home = 0) {
   return box;
 }
 
-const COLORS = ["#191919", "#d0301b", "#0b3d91", "#8a857b", "#a8700a", "#2b7a4b", "#9a3f7c", "#00798c", "#5b4bb7", "#6b4a2b"];
+// Line colors come from --s1 to --s10 in app.css, so they change with light and dark. Saved pictures always use the light ones.
+const LIGHT = ["#191919", "#d0301b", "#0b3d91", "#8a857b", "#a8700a", "#2b7a4b", "#9a3f7c", "#00798c", "#5b4bb7", "#6b4a2b"];
+const COLORS = LIGHT.map((_, i) => `var(--s${i + 1})`);
+const onPaper = (color) => color.replace(/var\(--s(\d+)\)/, (_, n) => LIGHT[n - 1]);
 const DASHES = ["", "", "", "7 4", "", "", "", "2 3", "", "9 3 2 3"];
 const tidy = (v) => v === null || v === undefined ? "none" : Math.abs(v) >= 1e-3 && Math.abs(v) < 1e4 ? String(+v.toPrecision(4)) : v.toExponential(2);
 
@@ -145,9 +148,10 @@ export async function savePicture(box, name) {
   svg.querySelectorAll("text").forEach((t) => t.setAttribute("style", "font:13px Arial,sans-serif;fill:#55524c"));
   svg.querySelectorAll(".grid").forEach((t) => t.setAttribute("stroke", "#e3e1db"));
   svg.querySelectorAll(".rule").forEach((t) => t.remove());
+  svg.querySelectorAll("path[stroke^='var(']").forEach((p) => p.setAttribute("stroke", onPaper(p.getAttribute("stroke"))));
   names.forEach((l, i) => {
     const x = 56 + (i % per) * 130, y = tall + 14 + Math.floor(i / per) * 20;
-    svg.append(s("path", { d: `M${x} ${y - 4}h18`, stroke: l.style.getPropertyValue("--c"), "stroke-width": 3 }), s("text", { x: x + 24, y, style: "font:13px Arial,sans-serif;fill:#191919" }, l.querySelector("span").textContent));
+    svg.append(s("path", { d: `M${x} ${y - 4}h18`, stroke: onPaper(l.style.getPropertyValue("--c")), "stroke-width": 3 }), s("text", { x: x + 24, y, style: "font:13px Arial,sans-serif;fill:#191919" }, l.querySelector("span").textContent));
   });
   svg.prepend(s("rect", { width: "100%", height: "100%", fill: "#fff" }));
   const image = new Image();

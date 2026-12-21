@@ -25,6 +25,8 @@ const SHAPES = {
   warn: "M12 3.5L22 20.5H2zM12 10v5M12 17.6v.4",
   stop: "M5 5l14 14M19 5L5 19",
   wait: "M12 3a9 9 0 1 0 9 9M12 7v5l3.5 2",
+  moon: "M20 14.6A8.2 8.2 0 1 1 9.4 4a6.6 6.6 0 0 0 10.6 10.6z",
+  sun: "M12 7.6a4.4 4.4 0 1 0 0 8.8a4.4 4.4 0 1 0 0-8.8M12 1.8v2.6M12 19.6v2.6M1.8 12h2.6M19.6 12h2.6M4.8 4.8l1.8 1.8M17.4 17.4l1.8 1.8M4.8 19.2l1.8-1.8M17.4 6.6l1.8-1.8",
 };
 export const icon = (name) => s("svg", { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": 2.4, "aria-hidden": "true" }, s("path", { d: SHAPES[name] }));
 
@@ -55,6 +57,29 @@ export async function api(path, body, options = {}) {
 }
 
 export const announce = (text) => { document.getElementById("announce").textContent = text; };
+
+/** "system" follows the computer's light or dark setting; "light" and "dark" stay put. Kept in the app's settings. */
+export const themeChoice = () => document.documentElement.dataset.theme || "system";
+export const isDark = () => themeChoice() === "system" ? matchMedia("(prefers-color-scheme: dark)").matches : themeChoice() === "dark";
+export function setTheme(choice) {
+  if (choice === "system") delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = choice;
+  document.dispatchEvent(new Event("pace-theme"));
+  api("/settings", { theme: choice }).catch(() => {});
+}
+
+/** A button that copies text, then says so for a moment. what names it for screen readers. */
+export function copyButton(text, what, label = "Copy") {
+  const button = h("button", { class: "link copy", type: "button", "aria-label": `Copy ${what}`, onclick: async () => {
+    try { await navigator.clipboard.writeText(text); } catch {
+      const area = h("textarea", { style: "position:fixed;opacity:0" }, text);
+      document.body.append(area); area.select(); document.execCommand("copy"); area.remove();
+    }
+    button.textContent = "Copied"; announce(`Copied ${what}`);
+    clearTimeout(button.reset); button.reset = setTimeout(() => { button.textContent = label; }, 1600);
+  } }, label);
+  return button;
+}
 
 export function size(bytes) {
   for (const [unit, scale] of [["GB", 1e9], ["MB", 1e6], ["KB", 1e3]]) if (bytes >= scale) return (bytes / scale).toFixed(bytes / scale < 100 ? 1 : 0) + " " + unit;

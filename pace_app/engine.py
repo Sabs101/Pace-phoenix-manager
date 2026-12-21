@@ -652,6 +652,19 @@ def build_rbv_run(stages):
     return src
 
 
+def build_rbv_main(solver_controls=False):
+    """Akash's mainScript.java. With solver_controls, it plays SolverControls.java (the CFL chosen
+    in the app) once, after meshing and before the staged run. A resumed case skips it: the
+    autosave already holds the setting."""
+    src = rbv_file("mainScript.java")
+    if not solver_controls:
+        return src
+    old = '      play("mesh.java");\n    }\n'
+    if src.count(old) != 1:
+        raise ValueError("mainScript.java: could not find where the mesh is built")
+    return src.replace(old, '      play("mesh.java");\n      play("SolverControls.java");   // the CFL chosen in the Pace app\n    }\n')
+
+
 def build_rbv_sbatch(job, account, nodes, ntasks, mem, walltime, qos, array, email, module):
     """Akash's SLURM script with the sidebar settings, and cases directly in <folder>/case_N."""
     sets = {"job-name": job, "account": account, "nodes": nodes, "ntasks-per-node": ntasks,

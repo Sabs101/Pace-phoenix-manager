@@ -1,5 +1,5 @@
 // The smaller pages: files on PACE, team presets and settings.
-import { announce, api, confirm, field, h, markField, problemBox, size, when, working } from "./lib.js";
+import { announce, api, confirm, copyButton, field, h, markField, problemBox, setTheme, size, themeChoice, when, working } from "./lib.js";
 import { useDraft } from "./new.js";
 import { guarded, mayLeave, stopUpload } from "./uploads.js";
 
@@ -23,19 +23,21 @@ export function filesView(main, parts) {
   async function load() {
     let data;
     try { data = await api(`/files?path=${encodeURIComponent(path)}`); } catch (problem) { body.replaceChildren(problemBox(problem, h("a", { class: "button", href: "#/files" }, "Back to the scratch folder"))); return; }
+    copyPath.replaceChildren(copyButton(data.full_path, "this folder's full path on PACE", "Copy this folder's path"));
     const cases = data.items.some((i) => i.folder && /^case_\d+$/.test(i.name)) && path && !path.startsWith("pace_runs");
     body.replaceChildren(...[cases && h("div", { class: "notice calm" }, h("h3", {}, "This looks like a results folder"), h("p", {}, "Add it to your runs to see its plots, logs and results."), h("div", { class: "row" }, h("button", { type: "button", onclick: (e) => working(e.currentTarget, trouble, async () => { location.hash = "#/runs/" + (await api("/adopt", { folder: path })).run; }) }, "Add to my runs"))),
       data.items.length ? h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", { class: "num" }, "Size"), h("th", {}, "Changed"), h("th", {}, h("span", { class: "sr" }, "Actions")))),
         h("tbody", {}, data.items.map((i) => { const full = (path ? path + "/" : "") + i.name; return h("tr", {}, h("td", { style: "overflow-wrap:anywhere" }, i.folder ? h("a", { href: to(full) }, i.name + "/") : i.name), h("td", { class: "num" }, i.folder ? "" : size(i.size)), h("td", {}, when(i.changed)),
-          h("td", {}, h("div", { class: "row", style: "justify-content:flex-end;flex-wrap:nowrap" }, !i.folder && /\.sim$/i.test(i.name) && h("button", { class: "link", type: "button", onclick: () => { useDraft({ sim: full }); location.hash = "#/new"; } }, "Use in a new run"),
+          h("td", {}, h("div", { class: "row", style: "justify-content:flex-end;flex-wrap:nowrap" }, copyButton(i.name, `the name ${i.name}`, "Copy name"), !i.folder && /\.sim$/i.test(i.name) && h("button", { class: "link", type: "button", onclick: () => { useDraft({ sim: full }); location.hash = "#/new"; } }, "Use in a new run"),
             !i.folder && h("a", { href: `/api/download?path=${encodeURIComponent(full)}`, download: i.name, style: "font-size:15px" }, "Download"), !i.folder && h("button", { class: "link danger", type: "button", "aria-label": `Delete ${i.name}`, onclick: () => remove(full, i) }, "Delete")))); })))) : h("p", { class: "quiet" }, "This folder is empty.")].filter(Boolean));
   }
   async function remove(full, item) {
     if (!await confirm(`Delete ${item.name}?`, `This permanently deletes ${size(item.size)} from PACE. It can't be undone.`, "Delete the file", "Keep it")) return;
     try { await api("/files/delete", { path: full }); announce(`${item.name} deleted`); trouble.replaceChildren(); await load(); } catch (problem) { trouble.replaceChildren(problemBox(problem)); }
   }
+  const copyPath = h("span", {});
   const crumbs = h("nav", { class: "path-crumbs", "aria-label": "Folder" }, h("a", { href: "#/files" }, "Scratch folder"), parts.map((p, i) => [h("span", { "aria-hidden": "true" }, "/"), i === parts.length - 1 ? h("b", { "aria-current": "page" }, p) : h("a", { href: to(parts.slice(0, i + 1).join("/")) }, p)]));
-  page.append(h("h1", {}, "PACE files"), h("p", {}, "Everything in your scratch folder on PACE. To bring a whole run home, use Save to my laptop on the run."), h("div", { class: "row", style: "justify-content:space-between" }, crumbs, add, input), trouble, body);
+  page.append(h("h1", {}, "PACE files"), h("p", {}, "Everything in your scratch folder on PACE. To bring a whole run home, use Save to my laptop on the run."), h("div", { class: "row", style: "justify-content:space-between" }, h("div", { class: "row" }, crumbs, copyPath), add, input), trouble, body);
   body.append(h("p", { class: "quiet" }, "Loading files."));
   main.append(page);
   load();
@@ -44,7 +46,7 @@ export function filesView(main, parts) {
 export function presetsView(main) {
   const body = h("div", {}, h("p", { class: "quiet" }, "Loading presets."));
   main.append(h("div", { class: "page" }, h("h1", {}, "Team presets"), h("p", {}, "Ready-made settings for common runs. Pick one, add your file, and change whatever you need."), body,
-    h("p", { class: "quiet" }, "To add one, set up a new run and choose Save these settings as a team preset under Advanced settings. Everyone gets it once the presets folder is on GitHub.")));
+    h("p", { class: "quiet" }, "To add one, set up a new run and open More settings on the last step, and choose Save these settings as a team preset. Everyone gets it once the presets folder is on GitHub.")));
   api("/presets").then(({ presets }) => body.replaceChildren(presets.length ? h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Preset"), h("th", {}, "What it does"), h("th", {}, h("span", { class: "sr" }, "Use")))),
     h("tbody", {}, presets.map((p) => h("tr", {}, h("td", {}, h("b", {}, p.name)), h("td", {}, p.description), h("td", { class: "num" }, h("button", { type: "button", "aria-label": `Use ${p.name}`, onclick: () => { useDraft(p.spec, p.name); location.hash = "#/new"; } }, "Use")))))))
     : h("p", {}, "No presets yet."))).catch((problem) => body.replaceChildren(problemBox(problem)));
@@ -68,6 +70,9 @@ export function settingsView(main, _, app) {
     if (action === "/quit") { document.body.replaceChildren(h("main", { class: "page" }, h("h1", {}, "The app has closed"), h("p", {}, "Your runs on PACE keep going. You can close this tab."))); return; }
     app.refresh();
   };
-  main.append(h("div", { class: "page" }, h("h1", {}, "Settings"), h("p", {}, `Signed in to PACE as ${state.username}.`), form,
+  const look = (value, title, help) => h("label", { class: "choice" }, h("input", { type: "radio", name: "theme", checked: themeChoice() === value, onchange: () => setTheme(value) }), h("span", {}, h("b", {}, title), h("small", {}, help)));
+  const appearance = h("fieldset", { style: "max-width:640px" }, h("legend", {}, "Light or dark"), h("div", { class: "choices" },
+    look("system", "Match this computer", "Follows the light or dark setting on your laptop."), look("light", "Light", "Always light."), look("dark", "Dark", "Always dark.")));
+  main.append(h("div", { class: "page" }, h("h1", {}, "Settings"), h("p", {}, `Signed in to PACE as ${state.username}.`), form, appearance,
     h("div", {}, h("h2", { style: "margin-bottom:12px" }, "Finished for now?"), h("div", { class: "row" }, h("button", { type: "button", onclick: () => leave("/disconnect") }, "Sign out"), h("button", { type: "button", onclick: () => leave("/quit") }, "Quit the app")), h("p", { class: "quiet", style: "margin-top:12px" }, "Runs on PACE keep going either way."))));
 }

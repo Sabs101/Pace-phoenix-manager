@@ -1,5 +1,5 @@
 // Your runs: the list on the left, the open run on the right.
-import { announce, api, ask, confirm, count, duration, field, h, markField, problemBox, repeat, size, when, working } from "./lib.js";
+import { announce, api, ask, confirm, copyButton, count, duration, field, h, markField, problemBox, repeat, size, when, working } from "./lib.js";
 import { pathLine, plot, savePicture } from "./drawing.js";
 import { saveDialog } from "./saves.js";
 import { useDraft } from "./new.js";
@@ -13,9 +13,9 @@ const seen = {
 const narrow = () => matchMedia("(max-width: 860px)").matches;
 
 export function runsView(main, [runId, caseId], app) {
-  const list = h("ul", {}), listNote = h("div", {}), detail = h("section", { class: "run", "aria-label": "Open run" });
-  const aside = h("aside", {}, h("h1", {}, "Your runs"), list, listNote,
-    h("p", { style: "margin-top:20px" }, h("button", { class: "link", type: "button", onclick: () => addOld(app) }, "Add results from the original app")));
+  const list = h("ul", {}), listNote = h("div", {}), others = h("div", { class: "others" }), detail = h("section", { class: "run", "aria-label": "Open run" });
+  const addLink = h("p", { style: "margin-top:20px" }, h("button", { class: "link", type: "button", onclick: () => addOld(app) }, "Add a results folder from PACE"));
+  const aside = h("aside", {}, h("h1", {}, "Your runs"), list, listNote, others, addLink);
   main.append(h("div", { class: "runs" + (runId ? " open" : "") }, aside, detail));
   const stops = [], rows = {};
   let first = true, left = false;
@@ -30,9 +30,10 @@ export function runsView(main, [runId, caseId], app) {
     }
     if (left) return;
     listNote.replaceChildren(data.queue_problem ? h("p", { class: "quiet small", style: "margin-top:14px" }, "PACE's queue isn't answering, so some statuses may be out of date.") : "");
+    otherJobs(others, data.others || []);
     if (!data.runs.length) {
       list.replaceChildren();
-      detail.replaceChildren(empty());
+      detail.replaceChildren(empty(), others);
       main.querySelector(".runs").classList.add("open", "none");
       aside.hidden = true;
       return;
@@ -71,6 +72,20 @@ const meter = (progress, state) => h("div", { class: "meter" + (["failed", "stop
 const empty = () => h("div", { class: "empty" }, h("h1", {}, "No runs yet"),
   h("p", {}, "Start with a STAR-CCM+ .sim file from your laptop. It goes to the supercomputer, gets meshed and solved, and is then ready to save back here."),
   h("div", { class: "row" }, h("a", { class: "button primary", href: "#/new" }, "Start your first run"), h("a", { href: "#/presets" }, "See the team presets")));
+
+/** Jobs in PACE's queue that no run here belongs to, such as ones from the original app. */
+function otherJobs(box, groups) {
+  const key = JSON.stringify(groups.map((g) => [g.path, g.add, g.jobs.map((j) => j.id + j.state)]));
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  const word = (state) => ({ RUNNING: "running", PENDING: "waiting", COMPLETING: "finishing", CONFIGURING: "starting", REQUEUED: "waiting to continue" })[state] || state.toLowerCase();
+  const states = (jobs) => Object.entries(jobs.reduce((n, j) => ({ ...n, [word(j.state)]: (n[word(j.state)] || 0) + 1 }), {})).map(([w, n]) => `${n} ${w}`).join(", ");
+  const trouble = h("div", {});
+  const watch = (folder, button) => working(button, trouble, () => api("/adopt", { folder })).then((r) => { if (r) location.hash = `#/runs/${r.run}`; });
+  box.replaceChildren(...(groups.length ? [h("h2", {}, "Other jobs on PACE"), h("p", { class: "quiet small" }, "In the queue now, but started outside this app, such as from the original app."),
+    h("ul", {}, groups.map((g) => h("li", {}, h("code", {}, g.where), h("span", {}, g.jobs.length === 1 ? `${g.jobs[0].name}, ${word(g.jobs[0].state)}` : `${g.jobs.length} jobs: ${states(g.jobs)}`),
+      g.add ? h("button", { class: "link", type: "button", onclick: (e) => watch(g.add, e.currentTarget) }, "Watch it here") : h("span", { class: "small" }, "No case folders here, so the app can't show its progress.")))), trouble] : []));
+}
 
 // ------------------------------------------------------------------ one run
 function openRun(root, runId, caseId, app, changed) {
@@ -143,7 +158,8 @@ function openRun(root, runId, caseId, app, changed) {
     const ready = (c ? [c] : run.cases).flatMap((x) => x.results || []), bytes = ready.reduce((n, f) => n + f.size, 0);
     const live = run.cases.some((x) => ACTIVE.includes(x.state)), again = (c ? [c] : run.cases).filter((x) => ["failed", "stopped"].includes(x.state)).map((x) => x.case);
     return h("header", { class: "run-head" },
-      h("div", {}, h(c && many ? "p" : "h1", c && many ? { class: "title" } : { class: "title", tabindex: "-1", "data-key": "title" }, run.name), c && many && h("h1", { tabindex: "-1", "data-key": "title", style: "margin-top:10px;font-size:22px;letter-spacing:-.012em" }, caseName(run, c.case)), h("p", {}, home(c) === 1 ? savedSentence(c) : sentence(run, c, bytes))),
+      h("div", {}, h(c && many ? "p" : "h1", c && many ? { class: "title" } : { class: "title", tabindex: "-1", "data-key": "title" }, run.name), c && many && h("h1", { tabindex: "-1", "data-key": "title", style: "margin-top:10px;font-size:22px;letter-spacing:-.012em" }, caseName(run, c.case)), h("p", {}, home(c) === 1 ? savedSentence(c) : sentence(run, c, bytes)),
+        run.where && h("p", { class: "where small" }, "On PACE in ", h("code", {}, run.where + (c && many ? `/case_${c.case}` : "")), " ", copyButton(run.full_path + (c && many ? `/case_${c.case}` : ""), "the full path on PACE", "Copy path"))),
       h("button", { class: ready.length && home(c) !== 1 ? "home" : "", type: "button", "data-key": "save", onclick: () => saveDialog(run, c ? [c.case] : run.cases.map((x) => x.case)) }, "Save to my laptop"),
       h("div", { class: "run-tools", style: "flex-basis:100%" },
         again.length > 0 && run.script && !["file", "settings"].includes(loadedCase?.failure?.fix) && h("button", { class: "link", type: "button", "data-key": "again", onclick: () => startAgain(run, again) }, again.length > 1 ? `Start ${again.length} cases again` : "Start again"),
@@ -344,7 +360,7 @@ function caseTable(run) {
 }
 
 async function addOld(app) {
-  const id = await ask("Add results from the original app", (close) => {
+  const id = await ask("Add a results folder from PACE", (close) => {
     const pick = h("select", {}), trouble = h("div", {}), button = h("button", { class: "primary", type: "button", disabled: true }, "Add this folder");
     api("/files").then((d) => { const f = d.items.filter((i) => i.folder && !["pace_runs", "pace_sims"].includes(i.name)); pick.replaceChildren(...f.map((i) => h("option", { value: i.name }, `${i.name}, ${when(i.changed)}`))); button.disabled = !f.length; }).catch((p) => trouble.replaceChildren(problemBox(p)));
     button.addEventListener("click", async () => { const r = await working(button, trouble, () => api("/adopt", { folder: pick.value })); if (r) close(r.run); });

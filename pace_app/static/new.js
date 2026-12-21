@@ -6,7 +6,7 @@ import { claim, mayStopUpload, onUpload, startUpload, stopUpload, upload, upload
 const STEPS = ["Simulation", "Cases", "Check and submit"];
 const KINDS = {
   single: ["One simulation", "Runs the file once, with the settings saved inside it."],
-  sweep: ["A sweep of many cases", "Runs the same model several times, such as at different angles or speeds."],
+  sweep: ["A sweep of many cases", "Runs the same model several times, changing any global parameters: angle, speed, flap angle and so on."],
   rbv: ["RBV staged landing", "Akash's scripts. Meshes once, then steps through the angles below without starting over."],
   continuation: ["Sideslip continuation", "Starts from a solved file and steps the angle, reusing each solution for the next."],
   mesh: ["Mesh only", "Builds the mesh, saves the file and stops."],
@@ -40,14 +40,19 @@ export function newRunView(main, _, app) {
   const num = (key, props = {}) => h("input", { type: "number", inputmode: "decimal", step: "any", value: String(spec[key] ?? ""), oninput: (e) => set(key, e.target.value === "" ? null : Number(e.target.value)), ...props });
   const tick = (key, title, help, redraw) => h("label", { class: "choice" }, h("input", { type: "checkbox", checked: !!spec[key], onchange: (e) => set(key, e.target.checked, redraw) }), h("span", {}, h("b", {}, title), help && h("small", {}, help)));
   const table = () => ["sweep", "rbv"].includes(spec.kind);
+  const CFL_KINDS = ["single", "sweep", "continuation", "rbv"];
+  const cflWords = () => !CFL_KINDS.includes(spec.kind) ? "" : spec.cfl === "fixed" ? `CFL fixed at ${spec.cfl_value}` : spec.cfl === "ramp" ? `CFL ramps to ${spec.cfl_value}` : "CFL from the file";
+  const leafOf = (name) => (name || "").trim().replace(/[^A-Za-z0-9_.-]+/g, "_").replace(/^\.+|\.+$/g, "").slice(0, 60) || "Results";
+  const where = () => `${spec.folder || "pace_runs"}/${leafOf(spec.name)}`;
+  const machine = () => `${Number(spec.nodes) > 1 ? `${spec.nodes} computers \u00d7 ` : ""}${spec.cores} cores, up to ${spec.hours} h`;
   const cases = () => spec.kind === "continuation" && spec.outer_name ? Math.max(1, Math.round((spec.outer_end - spec.outer_start) / spec.outer_step) + 1) : table() ? (step === 2 && testing() ? 1 : spec.rows.length) : 1;
 
   function summary() {
     const item = (label, value) => value && [h("dt", {}, label), h("dd", {}, value)];
     side.replaceChildren(...[h("h2", {}, spec.name || "Your run"), h("dl", {}, [
-      item("Simulation", file?.name || (sendingMine() && `${upload.name}, uploading`)), item("Running", KINDS[spec.kind][0] + (table() || cases() > 1 ? `, ${count(cases(), "case")}` : "")),
+      item("Simulation", file?.name || (sendingMine() && `${upload.name}, uploading`)), item("Folder on PACE", spec.name && where()), item("Running", KINDS[spec.kind][0] + (table() || cases() > 1 ? `, ${count(cases(), "case")}` : "")),
       item("Iterations", spec.kind === "rbv" ? spec.stages.reduce((n, x) => n + Number(x[1] || 0), 0).toLocaleString() + " per case" : ["single", "sweep"].includes(spec.kind) && Number(spec.iterations).toLocaleString()),
-      item("Queue", spec.queue === "embers" ? "Free" : `Paid, from ${spec.account}`), item("Started from", from)].filter(Boolean).map((pair) => h("div", {}, pair))),
+      item("Queue", spec.queue === "embers" ? "Free" : `Paid, from ${spec.account}`), item("Computer", machine()), item("Started from", from)].filter(Boolean).map((pair) => h("div", {}, pair))),
       resumed && h("p", { class: "quiet small", style: "margin-top:16px" }, "These are the settings you were working on earlier."),
       (resumed || from || file || step > 0) && h("p", { style: "margin-top:10px" }, h("button", { class: "link", type: "button", onclick: startOver }, "Start over"))].filter(Boolean));
   }
@@ -68,6 +73,7 @@ export function newRunView(main, _, app) {
     if (step === 0) {
       if (!spec.sim && !sendingMine()) return stop("sim", "Choose a simulation first");
       if (!spec.name.trim()) return stop("name", "Give the run a name");
+      if (!/^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)*$/.test(spec.folder || "pace_runs") || (spec.folder || "").split("/").some((p) => p === "." || p === "..")) return stop("folder", "A folder name can only use letters, numbers, dots, dashes and underscores", "Put / between a folder and the one inside it.");
     }
     if (step === 1 && table()) {
       if (!spec.columns.some((c) => c.trim())) return stop("rows", "Name at least one parameter");
@@ -145,7 +151,14 @@ export function newRunView(main, _, app) {
     }
     showUpload = picker;
     picker();
-    return [heading("Which simulation?"), place, field("Name this run", name, "Something you'll recognize later.", "name"), end("Next", false)];
+    const folder = h("input", { value: spec.folder || "pace_runs", list: "pace-folders", spellcheck: "false", autocapitalize: "none", autocomplete: "off", oninput: (e) => { set("folder", e.target.value.trim()); tellWhere(); } });
+    const folders = h("datalist", { id: "pace-folders" });
+    const folderField = field("Folder on PACE", folder, " ", "folder"), folderNote = folderField.querySelector("small");
+    const tellWhere = () => { folderNote.textContent = `Pick a folder in your scratch folder, or type a new name. This run goes in ${where()}${spec.folder && spec.folder !== "pace_runs" ? ", and is listed under Your runs as well" : ""}.`; };
+    name.addEventListener("input", tellWhere);
+    tellWhere();
+    api("/files").then((d) => folders.replaceChildren(...d.items.filter((i) => i.folder && !["pace_sims", ".starhome"].includes(i.name) && !i.name.startsWith(".")).map((i) => h("option", { value: i.name })))).catch(() => {});
+    return [heading("Which simulation?"), place, field("Name this run", name, "Something you'll recognize later. Its folder on PACE gets this name.", "name"), folderField, folders, end("Next", false)];
   }
 
   // ---------------------------------------------------------------- step 2
@@ -183,10 +196,10 @@ export function newRunView(main, _, app) {
     };
     const redraw = () => {
       const grid = h("table", { class: "cases", onpaste: (e) => { const t = e.clipboardData.getData("text"); if (/[\t\n]/.test(t.trim())) { e.preventDefault(); paste(t); } } },
-        h("thead", {}, h("tr", {}, h("th", { class: "n" }, "Case"), spec.columns.map((c, i) => h("th", {}, h("input", { value: c, "aria-label": `Parameter ${i + 1} name`, placeholder: "alpha", spellcheck: "false", style: `min-width:${Math.max(9, c.length + 4)}ch`, oninput: (e) => { spec.columns[i] = e.target.value; keep(); } }))), h("th", {}, h("button", { type: "button", onclick: () => { spec.columns.push(""); spec.rows.forEach((r) => r.push("")); keep(); redraw(); box.querySelectorAll("th input")[spec.columns.length - 1].focus(); } }, "Add parameter")))),
+        h("thead", {}, h("tr", {}, h("th", { class: "n" }, "Case"), spec.columns.map((c, i) => h("th", {}, h("input", { value: c, "aria-label": `Parameter ${i + 1} name`, placeholder: "alpha", spellcheck: "false", style: `min-width:${Math.max(9, c.length + 4)}ch`, oninput: (e) => { spec.columns[i] = e.target.value; keep(); } }))), h("th", {}, h("button", { type: "button", onclick: () => { spec.columns.push(""); spec.rows.forEach((r) => r.push("")); keep(); redraw(); box.querySelectorAll("th input")[spec.columns.length - 1].focus(); } }, "Add a parameter")))),
         h("tbody", {}, spec.rows.map((row, r) => h("tr", {}, h("td", { class: "n" }, r), spec.columns.map((c, i) => h("td", {}, h("input", { value: row[i] ?? "", inputmode: "decimal", "aria-label": `Case ${r}, ${c || "parameter " + (i + 1)}`, oninput: (e) => { row[i] = e.target.value; keep(); } }))), h("td", {}, h("button", { type: "button", "aria-label": `Remove case ${r}`, onclick: () => { spec.rows.splice(r, 1); keep(); summary(); redraw(); } }, "Remove"))))));
       const csv = h("input", { type: "file", accept: ".csv,text/csv", class: "sr", tabindex: "-1", onchange: async () => csv.files[0] && paste(await csv.files[0].text()) });
-      box.replaceChildren(h("div", {}, h("h2", {}, "Cases"), h("p", { class: "quiet" }, "One row per case. Column names must match the global parameters in your .sim, including capital letters. You can paste straight from a spreadsheet.")), h("div", { class: "scroll", style: "max-height:420px;overflow:auto" }, grid),
+      box.replaceChildren(h("div", {}, h("h2", {}, "Cases"), h("p", { class: "quiet" }, "One row per case, one column per global parameter in your .sim. Rename alpha to the parameter you want, or add more. Names must match the .sim exactly, including capital letters. You can paste straight from a spreadsheet.")), h("div", { class: "scroll", style: "max-height:420px;overflow:auto" }, grid),
         h("div", { class: "row" }, h("button", { type: "button", onclick: () => { spec.rows.push([...(spec.rows.at(-1) || spec.columns.map(() => ""))]); keep(); summary(); redraw(); box.querySelector("tbody tr:last-child input")?.focus(); } }, "Add a case"), h("button", { class: "link", type: "button", onclick: ranges }, "Build from ranges"), h("button", { class: "link", type: "button", onclick: () => csv.click() }, "Open a CSV file"), csv, spec.columns.length > 1 && h("button", { class: "link", type: "button", onclick: () => { spec.columns.pop(); spec.rows.forEach((r) => r.length = spec.columns.length); keep(); redraw(); } }, "Remove last parameter")));
     };
     async function ranges() {
@@ -220,17 +233,28 @@ export function newRunView(main, _, app) {
     submitButton = h("button", { class: "primary" });
     const nameButton = () => { submitButton.textContent = testing() ? "Submit 1 test case" : cases() > 1 ? `Submit all ${cases()} cases` : "Submit to PACE"; };
     nameButton();
-    const expert = h("details", { open: !!saved?.advanced }, h("summary", {}, "Advanced settings"), h("div", { class: "stack" },
-      h("div", { class: "grid" }, field("Cores per computer", num("cores"), null, "cores"), field("Memory per core (MB)", num("memory"), "7,500 fits a standard computer with 24 cores.", "memory"), field("Computers", num("nodes"), null, "nodes"), table() && field("Cases at once", num("at_once"), null, "at_once"), field("Account", text("account"), null, "account"), field("STAR-CCM+ version", text("module"), null, "module")),
-      ["single", "sweep", "continuation"].includes(spec.kind) && h("div", { class: "grid" }, field("CFL number", h("select", { onchange: (e) => { set("cfl", e.target.value); again(); } }, [["file", "Use what's in the file"], ...(spec.kind === "continuation" ? [] : [["ramp", "Ramp up slowly"]]), ["fixed", "Fixed value"]].map(([v, t]) => h("option", { value: v, selected: spec.cfl === v }, t))), "Ramping up is steadier if a case becomes unstable.", "cfl"), field("CFL value", num("cfl_value"), null, "cfl_value"), spec.kind !== "continuation" && field("Ramp over (iterations)", num("cfl_ramp"), null, "cfl_ramp")),
+    const computer = h("div", {}, h("h2", { style: "margin-bottom:12px" }, "Computer"), h("div", { class: "grid" },
+      field("Time limit in hours (walltime)", num("hours", { min: 1, step: 1 }), "If it needs longer, it continues in a new job.", "hours"),
+      field("Computers (nodes)", num("nodes", { min: 1, step: 1 }), null, "nodes"),
+      field("Cores (tasks per node)", num("cores", { min: 1, step: 1 }), "On each computer.", "cores"),
+      field("Memory per core in MB", num("memory", { min: 256, step: 256 }), "7,500 fits a standard computer with 24 cores.", "memory"),
+      table() && field("Cases at once", num("at_once", { min: 1, step: 1 }), "How many cases run side by side.", "at_once")));
+    computer.addEventListener("input", () => { summary(); again(); });
+    const foldNote = h("small", { class: "fold-note" });
+    const noteFold = () => { foldNote.textContent = [cflWords(), `account ${spec.account}`, spec.module].filter(Boolean).join(" \u00b7 "); };
+    const expert = h("details", { open: !!saved?.advanced }, h("summary", {}, "More settings", foldNote), h("div", { class: "stack" },
+      h("div", { class: "grid" }, field("Account (allocation)", text("account"), "The PACE account that runs it.", "account"), field("STAR-CCM+ version (module)", text("module"), null, "module")),
+      CFL_KINDS.includes(spec.kind) && h("div", { class: "grid" }, field("CFL number", h("select", { onchange: (e) => { set("cfl", e.target.value); again(); } }, [["file", "Use what's in the file"], ...(spec.kind === "continuation" ? [] : [["ramp", "Ramp up slowly"]]), ["fixed", "Fixed value"]].map(([v, t]) => h("option", { value: v, selected: spec.cfl === v }, t))), "Ramping up is steadier if a case becomes unstable.", "cfl"), field("CFL value", num("cfl_value"), null, "cfl_value"), spec.kind !== "continuation" && field("Ramp over (iterations)", num("cfl_ramp"), null, "cfl_ramp")),
       ["single", "sweep"].includes(spec.kind) && [tick("save_plots", "Save plot pictures"), h("div", { class: "grid" }, field("Only these plots", h("textarea", { rows: 3, oninput: (e) => set("plots", e.target.value) }, spec.plots), "One name per line. Empty saves them all.", "plots"), field("Only these reports", h("textarea", { rows: 3, oninput: (e) => set("reports", e.target.value) }, spec.reports), "One name per line. Empty saves them all.", "reports")), tick("scene_macro", "Also run my hardcopyPlots.java", "For scene pictures. The file must be in your scratch folder.")],
       h("div", { class: "row" }, h("button", { class: "link", type: "button", onclick: preview }, "Read the files this sends"), h("button", { class: "link", type: "button", onclick: savePreset }, "Save these settings as a team preset"))));
-    expert.addEventListener("input", again);
+    expert.addEventListener("input", () => { noteFold(); again(); });
+    expert.addEventListener("change", noteFold);
+    noteFold();
     check();
     return [heading("Check and submit"),
       spec.kind === "sweep" && spec.rows.length > 1 && h("fieldset", {}, h("legend", {}, "How many cases?"), [[true, "Only the first case, as a test", `Best for a new model. If it works, one click runs all ${spec.rows.length}.`], [false, `All ${spec.rows.length} cases`, "For a model you've already run this way."]].map(([v, t, n]) => h("label", { class: "choice" }, h("input", { type: "radio", name: "test", checked: testOnly === v, onchange: () => { testOnly = v; keep(); summary(); nameButton(); again(); } }), h("span", {}, h("b", {}, t), h("small", {}, n))))),
-      h("fieldset", {}, h("legend", {}, "Queue"), h("div", { class: "choices" }, queue("embers", "Free", "PACE can interrupt the run to make room for paid work. It then continues by itself from its last save point."), queue("inferno", "Paid", "PACE doesn't interrupt it. The cost goes to the team's account.")), charge),
-      h("div", { class: "grid" }, field("Time limit (hours)", num("hours", { onchange: again }), "If it needs longer, it continues in a new job.", "hours"), field("Email me at", text("email", { type: "email", onchange: again }), "PACE writes when the run ends.", "email")),
+      h("fieldset", {}, h("legend", {}, "Queue (QOS)"), h("div", { class: "choices" }, queue("embers", "Free", "PACE can interrupt the run to make room for paid work. It then continues by itself from its last save point."), queue("inferno", "Paid", "PACE doesn't interrupt it. The cost goes to the team's account.")), charge),
+      computer, field("Email me at", text("email", { type: "email", onchange: again }), "PACE writes when the run ends.", "email"),
       expert, h("div", {}, h("h2", { style: "margin-bottom:10px" }, "Checks"), list), trouble,
       h("div", { class: "steps-end" }, submitButton, h("button", { type: "button", onclick: () => go(1) }, "Back"))];
   }

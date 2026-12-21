@@ -1,7 +1,9 @@
 """Runs: checking the settings, submitting to PACE, and working out how each case is doing.
 
-Every run gets its own folder, <scratch>/pace_runs/<run id>/, holding its scripts,
-settings and case folders. Two runs can never overwrite each other's files.
+Every run gets its own folder, named after the run, inside a folder the person picks
+(pace_runs unless they choose another). It holds the run's scripts, settings and case
+folders, so two runs can never overwrite each other's files. A run kept elsewhere is
+also linked from pace_runs/, which is where the app looks for runs.
 """
 import datetime
 import json
@@ -10,7 +12,6 @@ import posixpath
 import re
 import shlex
 import time
-import uuid
 from pathlib import Path
 
 from . import engine
@@ -20,10 +21,11 @@ HERE = Path(__file__).resolve().parent
 RUNS, SIMS = "pace_runs", "pace_sims"
 NODE_MEMORY_MB = 187_000        # 24 cores x 7,500 MB runs on a standard node; 24 x 12,000 does not fit
 MAX_CASES = 500
+FOLDER = r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*"          # a folder inside scratch, such as RBV/landing
 KINDS = ("single", "sweep", "mesh", "rbv", "continuation")
 
 DEFAULTS = {
-    "kind": "single", "name": "", "sim": "", "iterations": 1000, "mesh": True, "columns": [], "rows": [], "planned": [],
+    "kind": "single", "name": "", "sim": "", "folder": RUNS, "iterations": 1000, "mesh": True, "columns": [], "rows": [], "planned": [],
     "queue": "embers", "hours": 7, "account": "paceship-rbp", "email": "",
     "nodes": 1, "cores": 24, "memory": 7500, "at_once": 4, "module": "starccmplus/20.02",
     "cfl": "file", "cfl_value": 50.0, "cfl_ramp": 200,
@@ -59,6 +61,10 @@ def read_spec(data):
         raise PaceError("Give the run a name", "Something you'll recognize later, like Kestrel alpha 12.",
                         code="field", detail="name")
     spec["sim"] = str(spec["sim"]).strip().strip("/")
+    spec["folder"] = str(spec["folder"] or "").strip().strip("/") or RUNS
+    if not re.fullmatch(FOLDER, spec["folder"]) or any(part in (".", "..") for part in spec["folder"].split("/")):
+        raise PaceError("A folder name can only use letters, numbers, dots, dashes and underscores",
+                        "Put / between a folder and the one inside it.", code="field", detail="folder")
     if not spec["sim"].lower().endswith(".sim"):
         raise PaceError("Choose a .sim file", code="field", detail="sim")
     number("iterations", "Iterations", 1, 100_000)
@@ -175,6 +181,9 @@ def build_files(spec, scene_macro=None):
     if spec["kind"] == "rbv":
         for name in engine.RBV_MACROS:
             files[name] = engine.build_rbv_run(spec["stages"]) if name == "run.java" else engine.rbv_file(name)
+        files["mainScript.java"] = engine.build_rbv_main(spec["cfl"] != "file")
+        if spec["cfl"] != "file":
+            files["SolverControls.java"] = engine.build_solver_controls(spec["cfl_value"], spec["cfl"] == "ramp", spec["cfl_ramp"])
         files["userParamsSweep.csv"] = table
         files["rbv_run.sbatch"] = engine.build_rbv_sbatch(job, spec["account"], spec["nodes"], spec["cores"], spec["memory"],
                                                           walltime, spec["queue"], array, spec["email"], spec["module"])
@@ -295,7 +304,7 @@ def plain_slurm(err):
             (r"[Ii]nvalid account", "The account name is wrong, or you don't have access to it. Ask your team lead to add you."),
             (r"[Ii]nvalid qos", "That queue isn't available for this account."),
             (r"[Tt]ime limit|QOSMaxWall", "The time limit is longer than this queue allows. Choose fewer hours."),
-            (r"[Mm]emory specification|node configuration", "No PACE computer has that many cores or that much memory. Lower them under Advanced."),
+            (r"[Mm]emory specification|node configuration", "No PACE computer has that many cores or that much memory. Lower them on the Check and submit step."),
             (r"QOSMaxSubmit|AssocMaxSubmit|QOSMax", "You've reached PACE's limit on jobs in this queue. Wait for some to finish.")):
         if re.search(pattern, err):
             return text
@@ -304,11 +313,28 @@ def plain_slurm(err):
 
 
 # ---------------------------------------------------------------- submitting
+def _free_name(sftp, parent, wanted):
+    """wanted, or wanted_2, wanted_3... whichever isn't taken in parent (links included)."""
+    name, n = wanted, 2
+    while True:
+        try:
+            sftp.lstat(f"{parent}/{name}")
+        except IOError:
+            return name
+        name, n = f"{wanted}_{n}", n + 1
+
+
+def _make_folders(cluster, sftp, relative):
+    path = cluster.path("")
+    for part in relative.split("/"):
+        path = f"{path}/{part}"
+        if not exists(sftp, path):
+            sftp.mkdir(path)
+
+
 def submit(cluster, spec):
     cases = case_numbers(spec)
-    slug = re.sub(r"[^a-z0-9]+", "-", spec["name"].lower()).strip("-")[:40] or "run"
-    run_id = time.strftime("%Y%m%d-%H%M") + f"-{slug}-{uuid.uuid4().hex[:4]}"
-    folder = cluster.path(f"{RUNS}/{run_id}")
+    base = spec.get("folder") or RUNS
     q = shlex.quote
     with cluster.sftp() as sftp:
         scene = None
@@ -318,11 +344,18 @@ def submit(cluster, spec):
                 raise PaceError("hardcopyPlots.java isn't in your scratch folder", "Upload it under PACE files, or turn off scene pictures.")
             scene, _ = engine.patch_hardcopy(read_text(sftp, source))
         files, script, watcher = build_files(spec, scene)
-        if not exists(sftp, cluster.path(RUNS)):
-            sftp.mkdir(cluster.path(RUNS))
+        _make_folders(cluster, sftp, RUNS)
+        _make_folders(cluster, sftp, base)
+        leaf = _free_name(sftp, cluster.path(base), engine.clean_folder_name(spec["name"])[:60])
+        folder = cluster.path(f"{base}/{leaf}")
         sftp.mkdir(folder)
+        run_id, link = leaf, None
+        if base != RUNS:                                        # the app finds every run through pace_runs/
+            run_id = _free_name(sftp, cluster.path(RUNS), leaf)
+            link = cluster.path(f"{RUNS}/{run_id}")
+            sftp.symlink(folder, link)
         manifest = {"name": spec["name"], "kind": spec["kind"], "cases": cases, "created": time.time(), "script": script,
-                    "watcher": watcher, "spec": spec}
+                    "watcher": watcher, "spec": spec, "folder": f"{base}/{leaf}"}
         files["run.json.new"] = json.dumps(manifest, indent=1)
         for name, text in files.items():
             write_text(sftp, f"{folder}/{name}", text)
@@ -346,7 +379,7 @@ mv run.json.new run.json
         raise PaceError("PACE didn't confirm the run in time",
                         "It may still have started. Check Runs before you submit it again.", code="unsure", detail=exc.title) from exc
     if status != 0:
-        cluster.run(f"rm -rf -- {q(folder)}")          # nothing started: leave no half-made run behind
+        cluster.run(f"rm -rf -- {q(folder)}" + (f"; rm -f -- {q(link)}" if link else ""))   # nothing started: leave no half-made run behind
         raise PaceError("PACE won't accept this job", plain_slurm(err), code="refused", detail=err[-600:])
     return run_id
 

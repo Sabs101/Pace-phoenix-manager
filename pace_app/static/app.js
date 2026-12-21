@@ -1,5 +1,5 @@
 // Chooses which screen to show. Addresses look like #/runs/<run>/<case>.
-import { api, h, problemBox, signedOut } from "./lib.js";
+import { api, h, icon, isDark, problemBox, setTheme, signedOut } from "./lib.js";
 import { connectView } from "./connect.js";
 import { runsView } from "./runs.js";
 import { newRunView } from "./new.js";
@@ -53,6 +53,16 @@ signedOut.addEventListener("out", (event) => {
   show();
 });
 window.addEventListener("hashchange", show);
+const themeButton = document.getElementById("theme");
+const paintTheme = () => {
+  themeButton.replaceChildren(icon(isDark() ? "sun" : "moon"));
+  themeButton.setAttribute("aria-pressed", String(isDark()));
+  themeButton.title = isDark() ? "Switch to light" : "Switch to dark";
+};
+themeButton.addEventListener("click", () => setTheme(isDark() ? "light" : "dark"));
+document.addEventListener("pace-theme", paintTheme);
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", paintTheme);
+paintTheme();
 document.querySelector(".skip").addEventListener("click", (event) => { event.preventDefault(); main.focus(); });
 // A tab left open in the background keeps the app running, so it is still there when the person comes back.
 setInterval(() => fetch("/api/transfers").catch(() => {}), 600000);

@@ -3,6 +3,7 @@
     python -m unittest discover tests -v
 """
 import json
+import shlex
 import sys
 import tempfile
 import threading
@@ -77,7 +78,7 @@ class PracticeTests(unittest.TestCase):
     def quiet(self, run_id, seconds=40):
         """Wait until nothing from this run is queued or running, recovery jobs included."""
         deadline = time.monotonic() + seconds
-        while any(run_id in j["folder"] and j["state"] in ("PENDING", "RUNNING") for _, j in self.world.load()):
+        while any(Path(j["folder"]).name == run_id and j["state"] in ("PENDING", "RUNNING") for _, j in self.world.load()):
             self.assertLess(time.monotonic(), deadline, "jobs never settled")
             time.sleep(0.2)
 
@@ -208,6 +209,38 @@ class PracticeTests(unittest.TestCase):
         self.assertFalse(list(self.world.scratch.glob("*.java")))
         self.wait(a, ("finished",)), self.wait(b, ("finished",))
 
+    def test_a_run_can_go_in_a_chosen_folder(self):
+        run_id = runs.submit(self.cluster, self.spec(name="Flap sweep", folder="Wing/flaps", iterations=60))
+        real = self.world.scratch / "Wing" / "flaps" / run_id
+        self.assertTrue(run_id.startswith("Flap_sweep"))
+        self.assertTrue((real / "run.json").exists())
+        self.assertTrue((self.folder(run_id) / "run.json").exists())       # listed with the other runs
+        self.assertEqual(self.one(run_id)["where"], f"Wing/flaps/{run_id}")
+        self.assertEqual(self.wait(run_id, ("finished", "failed"))[0]["state"], "finished")
+        again = runs.submit(self.cluster, self.spec(name="Flap sweep", folder="Wing/flaps", iterations=60))
+        self.assertNotEqual(again, run_id)                                   # a second run never reuses the folder
+        self.wait(again, ("finished", "failed"))
+        for bad in ("../elsewhere", "Wing/../..", "a b"):
+            with self.assertRaises(PaceError) as caught:
+                self.spec(folder=bad)
+            self.assertEqual(caught.exception.detail, "folder")
+
+    def test_jobs_started_elsewhere_are_listed(self):
+        old = self.world.scratch / "OldWing"
+        (old / "case_0").mkdir(parents=True, exist_ok=True)
+        (old / "job.sh").write_text("#!/bin/bash\n#SBATCH --account=paceship-rbp\n#SBATCH --job-name=oldWing\n#SBATCH --qos=embers\n"
+                                    "#SBATCH --time=1:00:00\nsleep 30\n", encoding="utf-8", newline="\n")
+        _, err, status = self.cluster.run(f"cd {shlex.quote(self.cluster.path('OldWing'))} && sbatch job.sh")
+        self.assertEqual(status, 0, err)
+        try:
+            group = next(g for g in runs.fetch(self.cluster)["others"] if g["where"] == "OldWing")
+            self.assertEqual(group["add"], "OldWing")
+            self.assertEqual(group["jobs"][0]["name"], "oldWing")
+            runs.adopt(self.cluster, group["add"])
+            self.assertFalse(any(g["where"] == "OldWing" for g in runs.fetch(self.cluster)["others"]))
+        finally:
+            self.cluster.run("ids=$(squeue -h -u \"$USER\" -o '%i|%j' | awk -F'|' '$2==\"oldWing\" {print $1}'); [ -z \"$ids\" ] || scancel $ids")
+
     # ---- sweeps and the advanced kinds
     def test_sweep_gives_each_case_its_own_row(self):
         run_id = runs.submit(self.cluster, self.spec(kind="sweep", columns=["ID", "alpha", "beta"], rows=[[0, 0, 0], [1, 4, 0], [2, 8, -7]], at_once=2))
@@ -219,11 +252,20 @@ class PracticeTests(unittest.TestCase):
         rbv = runs.submit(self.cluster, self.spec(kind="rbv", columns=["alpha", "beta"], rows=[["0", "0"]], stages=[[10, 100, False], [15, 60, True]]))
         beta = runs.submit(self.cluster, self.spec(kind="continuation", beta_start=0, beta_end=4, beta_step=2))
         self.assertIn("STAGE_ITERS = {100, 60}", (self.folder(rbv) / "run.java").read_text().replace("   ", " ").replace("  ", " "))
+        self.assertNotIn("SolverControls", (self.folder(rbv) / "mainScript.java").read_text())
         self.assertEqual(self.wait(rbv, ("finished", "failed"))[0]["state"], "finished")
         # the continuation script insists on a real, converged sim (over 10 MB) before it starts
         run, _ = self.wait(beta, ("finished", "failed"))
         self.assertEqual(run["state"], "failed")
         self.assertIn("no mesh/solution", next((self.folder(beta) / "case_0").glob("slurm-*.out")).read_text())
+
+    def test_rbv_can_set_the_cfl(self):
+        files, _, _ = runs.build_files(self.spec(kind="rbv", columns=["alpha"], rows=[["0"]], cfl="fixed", cfl_value=20))
+        self.assertIn('play("SolverControls.java")', files["mainScript.java"])
+        self.assertIn("CFL = 20.0;", files["SolverControls.java"])
+        self.assertIn("RAMP = false;", files["SolverControls.java"])
+        files, _, _ = runs.build_files(self.spec(kind="rbv", columns=["alpha"], rows=[["0"]], cfl="ramp", cfl_value=50, cfl_ramp=300))
+        self.assertIn("RAMP_ITERATIONS = 300;", files["SolverControls.java"])
 
     # ---- when things go wrong
     def test_failures_are_explained(self):
@@ -259,7 +301,7 @@ class PracticeTests(unittest.TestCase):
         with self.assertRaises(PaceError) as caught:
             runs.submit(self.cluster, self.spec(account="someone-else"))
         self.assertIn("account", caught.exception.help)
-        self.assertFalse({p.name for p in (self.world.scratch / "pace_runs").glob("*someone*")} - before)
+        self.assertEqual({p.name for p in (self.world.scratch / "pace_runs").glob("*")}, before)
         self.assertEqual([p for p in (self.world.scratch / "pace_runs").glob("*/run.json.new")], [])
 
     def test_checks_catch_problems_first(self):

@@ -145,7 +145,7 @@ def state(app, s, request, body):
     connected = bool(s.cluster and s.cluster.connected)
     return {"connected": connected, "username": s.cluster.username if connected else saved.get("username", ""),
             "email": saved.get("email", ""), "save_folder": saved.get("save_folder", ""), "practice": bool(app.practice),
-            "host": saved.get("host", DEFAULT_HOST), "defaults": runs.DEFAULTS, "stages": engine.rbv_default_stages(),
+            "host": saved.get("host", DEFAULT_HOST), "theme": saved.get("theme", "system"), "defaults": runs.DEFAULTS, "stages": engine.rbv_default_stages(),
             "rbv_table": engine.rbv_file("userParamsSweep.csv")}
 
 
@@ -197,6 +197,8 @@ def save_settings(app, s, request, body):
         if not re.fullmatch(r"[^@\s,;'\"]+@[^@\s,;'\"]+\.[A-Za-z]{2,}", email):
             raise PaceError("Enter a valid email address", code="field", detail="email")
         changes["email"] = email
+    if body.get("theme") in ("system", "light", "dark"):
+        changes["theme"] = body["theme"]
     if "host" in body:
         if not re.fullmatch(r"[A-Za-z0-9.-]+", str(body["host"]).strip()):
             raise PaceError("That server name isn't valid", code="field", detail="host")
@@ -218,7 +220,7 @@ def _status(s, run_id="", fresh=4.0):
 def list_runs(app, s, request, body):
     data = _status(s, fresh=0 if request.query_params.get("fresh") else 4.0)
     slim = [{k: v for k, v in r.items() if k not in ("cases", "spec", "script", "watcher")} for r in data["runs"]]
-    return {"runs": slim, "now": data["now"], "queue_problem": data["queue_problem"]}
+    return {"runs": slim, "now": data["now"], "queue_problem": data["queue_problem"], "others": data.get("others", [])}
 
 
 def _one(s, run_id):
@@ -389,7 +391,7 @@ def list_files(app, s, request, body):
     items = [{"name": a.filename, "folder": stat.S_ISDIR(a.st_mode), "size": a.st_size, "changed": a.st_mtime}
              for a in entries if not a.filename.startswith(".")]
     items.sort(key=lambda i: (not i["folder"], i["name"].lower()))
-    return {"path": relative.strip("/"), "items": items}
+    return {"path": relative.strip("/"), "full_path": cluster.path(relative), "items": items}
 
 
 def find_sims(app, s, request, body):
@@ -639,6 +641,9 @@ def build(app):
         if app.session(request) is None:
             return HTMLResponse("<!doctype html><title>Pace</title><p style='font:18px sans-serif;margin:3em'>Open Pace from its shortcut to use this page.</p>", 403)
         page = (HERE / "static" / "index.html").read_text(encoding="utf-8")
+        theme = app.settings().get("theme")
+        if theme in ("light", "dark"):                          # set before the page draws, so it never flashes
+            page = page.replace('<html lang="en">', f'<html lang="en" data-theme="{theme}">', 1)
         return HTMLResponse(page, headers={
             "Cache-Control": "no-store", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
             "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'"})
