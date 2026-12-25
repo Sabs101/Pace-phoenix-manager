@@ -166,15 +166,25 @@ export function clearFields(root) {
 }
 
 /** Call again and again while the page is visible. Returns a function that stops it. */
-export function repeat(seconds, action) {
-  let stopped = false, timer;
+export function repeat(seconds, action, immediate = false) {
+  let stopped = false, running = false, timer;
   const tick = async () => {
-    if (stopped) return;
-    if (!document.hidden) await action().catch(() => {});
-    if (!stopped) timer = setTimeout(tick, seconds * 1000);
+    if (stopped || running) return;
+    clearTimeout(timer);
+    timer = undefined;
+    running = true;
+    try {
+      if (!document.hidden) await action();
+    } catch { /* the next poll can recover */ }
+    finally {
+      running = false;
+      if (!stopped) timer = setTimeout(tick, seconds * 1000);
+    }
   };
-  const wake = () => { if (!document.hidden && !stopped) { clearTimeout(timer); tick(); } };
+  // A visibility change while a request is running must not start a second
+  // polling chain. The original request schedules the next poll on completion.
+  const wake = () => { if (!document.hidden && !stopped && !running) { clearTimeout(timer); tick(); } };
   document.addEventListener("visibilitychange", wake);
-  timer = setTimeout(tick, seconds * 1000);
+  if (immediate) tick(); else timer = setTimeout(tick, seconds * 1000);
   return () => { stopped = true; clearTimeout(timer); document.removeEventListener("visibilitychange", wake); };
 }

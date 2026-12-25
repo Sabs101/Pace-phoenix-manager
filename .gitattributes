@@ -1,5 +1,0 @@
-# Shell scripts stop working on PACE and in Git Bash if Windows line endings get in.
-*.sh text eol=lf
-*.sbatch text eol=lf
-*.java text eol=lf
-*.woff2 binary

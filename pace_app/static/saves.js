@@ -24,7 +24,7 @@ function showUpload() {
   showBar();
 }
 onUpload(showUpload);
-const PARTS = [["solved", "Solved simulation", "Opens in STAR-CCM+"], ["plots", "Plot pictures", "PNG files"], ["numbers", "Result numbers", "Forces and settings as text"], ["logs", "Logs", "Useful if you need help"]];
+const PARTS = [["solved", "Solved simulation", "Opens in STAR-CCM+"], ["plots", "Plot pictures", "Original PNGs organized by case and sweep condition"], ["numbers", "Result numbers", "Forces and settings as text"], ["logs", "Logs", "Useful if you need help"]];
 let timer = null;
 const states = new Map();
 
@@ -47,10 +47,11 @@ export async function saveDialog(run, cases) {
       } },
       h("div", { class: "choices" }, PARTS.map(([k, name, help]) => {
         const part = info.parts[k];
-        boxes[k] = h("input", { type: "checkbox", checked: part.files > 0 && k !== "logs", disabled: !part.files, onchange: sum });
+        const defaultPart = ["plots","solved","numbers","logs"].find(p=>info.parts[p].files>0);
+        boxes[k] = h("input", { type: "checkbox", checked: k === defaultPart, disabled: !part.files, onchange: sum });
         return h("label", { class: "choice" }, boxes[k], h("span", {}, h("b", {}, name), h("small", {}, part.files ? `${help}. ${count(part.files, "file")}, ${size(part.size)}` : "Not ready yet")));
       })),
-      h("div", { class: "field", style: "max-width:none" }, h("label", { for: "save-folder" }, "Folder on this laptop"), h("div", { class: "row", style: "flex-wrap:nowrap" }, folder, choose), h("small", {}, `The files go in a new folder called \u201c${run.name}\u201d inside it. Keep the laptop awake until they're all copied.`)),
+      h("div", { class: "field", style: "max-width:none" }, h("label", { for: "save-folder" }, "Folder on this laptop"), h("div", { class: "row", style: "flex-wrap:nowrap" }, folder, choose), h("small", {}, `The files go in a folder named for \u201c${run.name}\u201d inside it. If that name is already in use, Pace adds a suffix to protect the existing files. Pictures are grouped under case folders, with no recovery JSON files. Select the simulation, result numbers or logs only if you also want them.`)),
       trouble, h("div", { class: "row" }, go, h("button", { type: "button", onclick: () => close() }, "Cancel"), h("span", {}, "Total ", total)));
       folder.id = "save-folder";
       folder.dataset.field = "folder";
@@ -62,45 +63,76 @@ export async function saveDialog(run, cases) {
   if (started) watchSaves();
 }
 
-let online = true;
-/** Signed in or out. Coming back online carries on with any copy the lost connection stopped. */
+let online = true, inFlight = false, refresh = false;
+const active = t => ["copying","stopping"].includes(t.state);
+const problems = new Map();
+/** Reconnect only resumes saves interrupted by a dropped connection, not user stops. */
 export async function setOnline(now) {
   const back = now && !online;
   online = now;
   delete list.dataset.key;
   if (back) {
-    const { transfers } = await api("/transfers").catch(() => ({ transfers: [] }));
-    for (const t of transfers) if (t.state === "failed" && t.dropped) await api(`/transfers/${t.id}`, { action: "resume" }).catch(() => {});
+    const { transfers } = await api("/transfers").catch(() => ({transfers:[]}));
+    for (const t of transfers) if (t.state === "failed" && t.dropped) {
+      try { await api(`/transfers/${t.id}`,{action:"resume"}); }
+      catch(p){ problems.set(t.id,p.title||p.message); }
+    }
   }
   watchSaves();
 }
 
 export async function watchSaves() {
   clearTimeout(timer);
-  let transfers;
-  try { transfers = (await api("/transfers")).transfers; } catch { return; }
-  for (const t of transfers) {
-    if (states.get(t.id) === "copying" && t.state !== "copying") announce(t.state === "finished" ? `${t.title} is saved on your laptop` : `Saving ${t.title} stopped`);
-    states.set(t.id, t.state);
+  if(inFlight){refresh=true;return;}
+  inFlight=true;
+  try {
+    const transfers=(await api("/transfers")).transfers;
+    for(const t of transfers){
+      if(["copying","stopping"].includes(states.get(t.id))&&!active(t)) announce(t.state==="finished"?`${t.title} is saved on your laptop`:`Saving ${t.title} stopped`);
+      states.set(t.id,t.state);
+    }
+    document.dispatchEvent(new CustomEvent("pace-saves",{detail:transfers}));
+    const key=transfers.map(t=>[t.id,t.state,online].join()).join("|");
+    if(list.dataset.key!==key){
+      list.dataset.key=key;
+      const expanded=list.querySelector(".completed-saves")?.open || false;
+      const rows=transfers.map(t=>{
+        const act=(action,label)=>h("button",{class:"link",type:"button",onclick:async e=>{
+          const button=e.currentTarget;button.disabled=true;problems.delete(t.id);
+          if(action==="cancel")button.textContent="Stopping…";
+          try {await api(`/transfers/${t.id}`,{action});}
+          catch(p){problems.set(t.id,p.title||p.message);button.textContent=label;button.disabled=false;}
+          finally {watchSaves();}
+        }},label);
+        return h("article",{id:"save-"+t.id},
+          h("div",{},h("b",{},({copying:"Saving ",stopping:"Stopping ",finished:"Saved ",failed:"Couldn't finish saving ",cancelled:"Paused "})[t.state]+t.title),h("p",{class:"quiet small"}),h("span",{class:"small transfer-error",role:"alert"})),
+          t.state==="finished"?h("span",{}):h("div",{class:"meter",role:"progressbar","aria-label":`Saving ${t.title}`,"aria-valuemin":0,"aria-valuemax":100},h("i",{})),
+          h("div",{class:"row"},t.state==="copying"&&act("cancel","Stop"),t.state==="stopping"&&h("button",{type:"button",class:"link",disabled:true},"Stopping…"),
+            t.state==="finished"&&act("open","Open folder"),
+            ["failed","cancelled"].includes(t.state)&&(online?act("resume","Resume"):h("button",{class:"link",type:"button",onclick:()=>document.querySelector("input[type=password]")?.focus()},"Sign in to resume")),
+            !active(t)&&act("clear","Dismiss")));
+      });
+      const completed=rows.filter((row,i)=>transfers[i].state==="finished");
+      const current=rows.filter((row,i)=>transfers[i].state!=="finished");
+      list.replaceChildren(...current, completed.length ? h("details",{class:"completed-saves",open:expanded},
+        h("summary",{},`Completed downloads (${completed.length})`), ...completed) : "");
+    }
+    showBar();
+    for(const t of transfers){
+      const row=document.getElementById("save-"+t.id),share=t.total?Math.min(1,t.done/t.total):1;
+      const left=t.seconds_left==null?"":t.seconds_left<60?", less than a minute left":`, about ${duration(t.seconds_left/60)} left`;
+      const speed=t.state==="copying"&&t.speed>0?` · ${size(t.speed)}/s`:"";
+      const suffix=t.state==="cancelled"?" · partial files kept":t.state==="stopping"?" · closing transfer channel":t.state==="copying"&&t.speed===0?" · preparing or waiting for data":"";
+      row.querySelector("p").textContent=t.state==="finished"?`${count(t.files,"file")}, ${size(t.total)}, in ${t.folder.split(/[\\/]/).slice(-2).join(" / ")}`:
+        (t.error?t.error+" ":"")+`${size(t.done)} of ${size(t.total)} · ${Math.floor(share*100)}%${speed}${left}${suffix}`+(t.file?` · ${t.file}`:"");
+      row.querySelector(".transfer-error").textContent=problems.get(t.id)||"";
+      const fill=row.querySelector(".meter i");
+      if(fill){fill.style.width=share*100+"%";fill.parentElement.setAttribute("aria-valuenow",Math.round(share*100));}
+    }
+    if(transfers.some(active))timer=setTimeout(watchSaves,1000);
+  } catch(p){
+    if(list.children.length)timer=setTimeout(watchSaves,3000);
+  } finally {
+    inFlight=false;if(refresh){refresh=false;watchSaves();}
   }
-  document.dispatchEvent(new CustomEvent("pace-saves", { detail: transfers }));
-  const key = (t) => [t.id, t.state].join();
-  if (list.dataset.key !== transfers.map(key).join("|")) {
-    list.dataset.key = transfers.map(key).join("|");
-    list.replaceChildren(...transfers.map((t) => {
-      const act = (action, text, style = "link") => h("button", { class: style, type: "button", onclick: async () => { await api(`/transfers/${t.id}`, { action }).catch(() => {}); watchSaves(); } }, text);
-      return h("article", { id: "save-" + t.id }, h("div", {}, h("b", {}, { copying: "Saving ", finished: "Saved ", failed: "Couldn't finish saving ", cancelled: "Stopped saving " }[t.state] + t.title), h("p", { class: "quiet small" })),
-        t.state === "finished" ? h("span", {}) : h("div", { class: "meter", role: "progressbar", "aria-label": `Saving ${t.title}`, "aria-valuemin": 0, "aria-valuemax": 100 }, h("i", {})),
-        h("div", { class: "row" }, t.state === "copying" && act("cancel", "Stop"), t.state === "finished" && act("open", "Open the folder"), ["failed", "cancelled"].includes(t.state) && (online ? act("resume", "Carry on") : h("button", { class: "link", type: "button", onclick: () => document.querySelector("input[type=password]")?.focus() }, "Sign in to carry on")), t.state !== "copying" && act("clear", "Dismiss")));
-    }));
-  }
-  showBar();
-  for (const t of transfers) {
-    const row = document.getElementById("save-" + t.id), share = t.total ? t.done / t.total : 1;
-    const left = !t.seconds_left ? "" : t.seconds_left < 60 ? ", less than a minute left" : `, about ${duration(t.seconds_left / 60)} left`;
-    row.querySelector("p").textContent = t.state === "finished" ? `${t.of > 1 ? `${t.cases.length} of ${t.of} solved cases, ` : ""}${count(t.files, "file")}, ${size(t.total)}, in ${t.folder.split(/[\\/]/).slice(-2).join(" / ")}` : (t.error ? t.error + " " : "") + `${size(t.done)} of ${size(t.total)}${left}`;
-    const fill = row.querySelector(".meter i");
-    if (fill) { fill.style.width = share * 100 + "%"; fill.parentElement.setAttribute("aria-valuenow", Math.round(share * 100)); }
-  }
-  if (transfers.some((t) => t.state === "copying")) timer = setTimeout(watchSaves, 1000);
 }

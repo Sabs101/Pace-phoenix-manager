@@ -1,13 +1,15 @@
 // New run, in three steps: the simulation, what to run, then check and submit.
 import { api, ask, clearFields, confirm, count, field, h, icon, markField, problemBox, size, when, working } from "./lib.js";
 import { pathLine } from "./drawing.js";
+import { combine, MAX_CASES, parseSweepTable, validateTable } from "./sweep-table.js";
+export { combine } from "./sweep-table.js";
 import { claim, mayStopUpload, onUpload, startUpload, stopUpload, upload, uploading, uploadText } from "./uploads.js";
 
 const STEPS = ["Simulation", "Cases", "Check and submit"];
 const KINDS = {
   single: ["One simulation", "Runs the file once, with the settings saved inside it."],
-  sweep: ["A sweep of many cases", "Runs the same model several times, changing any global parameters: angle, speed, flap angle and so on."],
-  rbv: ["RBV staged landing", "Akash's scripts. Meshes once, then steps through the angles below without starting over."],
+  sweep: ["Parameter sweep", "Runs independent cases by varying numeric global parameters in your .sim."],
+  rbv: ["Staged parameter sweep", "Meshes once per case, then changes a global parameter in successive stages, reusing the flow solution."],
   continuation: ["Sideslip continuation", "Starts from a solved file and steps the angle, reusing each solution for the next."],
   mesh: ["Mesh only", "Builds the mesh, saves the file and stops."],
 };
@@ -19,7 +21,7 @@ export const draftId = () => load()?.id;
 export function useDraft(spec, from = "", { step = 0, all = false, advanced = false } = {}) { store({ id: crypto.randomUUID(), spec: { ...spec, rows: spec.planned?.length ? spec.planned : spec.rows || [], planned: [] }, step, from, all, advanced, prepared: true }); }
 
 export function newRunView(main, _, app) {
-  const { defaults, stages, rbv_table, email } = app.state, saved = load();
+  const { defaults, email } = app.state, saved = load();
   const spec = { ...defaults, email, ...(saved?.spec || {}) };
   if (!spec.email) spec.email = email;
   let step = saved?.step || 0, file = saved?.file || (saved?.spec?.sim ? { path: saved.spec.sim, name: saved.spec.sim.split("/").pop() } : null), from = saved?.from || "", checking = null, paid = false, testOnly = !saved?.all, checked = null;
@@ -76,9 +78,13 @@ export function newRunView(main, _, app) {
       if (!/^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)*$/.test(spec.folder || "pace_runs") || (spec.folder || "").split("/").some((p) => p === "." || p === "..")) return stop("folder", "A folder name can only use letters, numbers, dots, dashes and underscores", "Put / between a folder and the one inside it.");
     }
     if (step === 1 && table()) {
-      if (!spec.columns.some((c) => c.trim())) return stop("rows", "Name at least one parameter");
-      const bad = spec.rows.findIndex((r) => spec.columns.some((c, i) => c.trim() && (String(r[i] ?? "").trim() === "" || !Number.isFinite(Number(r[i])))));
-      if (!spec.rows.length || bad >= 0) return stop("rows", spec.rows.length ? `Case ${bad} needs a number in every column` : "Add at least one case");
+      try { Object.assign(spec, validateTable(spec.columns, spec.rows)); }
+      catch (error) { return stop("rows", error.message); }
+    }
+    if (step === 1 && spec.kind === "rbv") {
+      if (!spec.stage_parameter?.trim() || /^ID$/i.test(spec.stage_parameter.trim())) return stop("stage_parameter", "Enter the exact scalar parameter name");
+      if (!spec.stages.length || spec.stages.some(r => r[0] === null || !Number.isFinite(r[0]) || !Number.isInteger(r[1]) || r[1] < 1) || spec.stages.reduce((n, r) => n + r[1], 0) > 100000)
+        return stop("stages", "Every stage needs a finite value and a positive whole iteration count (100,000 total maximum).");
     }
     if (step === 1 && !spec.sim) return form.querySelector(".steps-end").after(h("p", { class: "problem", role: "alert" }, sendingMine() ? "The file is still uploading. You can go on as soon as it's done." : "Go back and choose a simulation first."));
     if (step < 2) return go(step + 1);
@@ -164,8 +170,12 @@ export function newRunView(main, _, app) {
   // ---------------------------------------------------------------- step 2
   function whatToRun() {
     const choice = (kind) => h("label", { class: "choice" }, h("input", { type: "radio", name: "kind", checked: spec.kind === kind, onchange: () => {
-      if (kind === "rbv" && !spec.stages.length) spec.stages = stages.map((x) => [...x]);
-      if (kind === "rbv" && !spec.rows.length) { const [a, ...b] = rbv_table.trim().split(/\r?\n/).map((l) => l.split(",").slice(1)); spec.columns = a; spec.rows = b; }
+      if (kind === "rbv" && !spec.stages.length) {
+        spec.stage_parameter = spec.columns[0] || "";
+        spec.stage_switch_model = false;
+        spec.stages = [[null, 1000, false]];
+      }
+      if (kind === "rbv" && !spec.rows.length) { spec.columns = [spec.stage_parameter || "parameter"]; spec.rows = [["0"]]; }
       if (kind === "sweep" && !spec.columns.length) { spec.columns = ["alpha"]; spec.rows = [["0"], ["4"], ["8"]]; }
       set("kind", kind, true); form.querySelector("input[name=kind]:checked")?.focus();
     } }), h("span", {}, h("b", {}, KINDS[kind][0]), h("small", {}, KINDS[kind][1])));
@@ -174,7 +184,7 @@ export function newRunView(main, _, app) {
       h("details", { open: more.includes(spec.kind) }, h("summary", {}, "More kinds of run"), h("div", { class: "choices" }, more.map(choice))))];
     if (["single", "sweep"].includes(spec.kind)) parts.push(
       h("div", { class: "grid" }, field("Iterations", num("iterations", { min: 1, step: 1 }), "How long the solver runs. 1,000 is a common start.", "iterations")),
-      tick("mesh", "Build the mesh first", "Turn this off if the file is already meshed."));
+      tick("mesh", "Build the mesh first", "Keep this on if any parameter changes geometry or requires remeshing. Turn it off only if the existing mesh is valid."));
     if (table()) parts.push(caseTable());
     if (spec.kind === "rbv") parts.push(stageTable());
     if (spec.kind === "continuation") parts.push(h("div", { class: "grid" }, field("Angle parameter", text("beta_name"), "Its exact name in the .sim.", "beta_name"), field("First angle", num("beta_start"), "Leave empty to start where the file is.", "beta_start"), field("Last angle", num("beta_end"), null, "beta_end"), field("Step", num("beta_step"), null, "beta_step"),
@@ -186,38 +196,41 @@ export function newRunView(main, _, app) {
 
   function caseTable() {
     const box = h("div", { class: "stack", "data-field": "rows" });
-    const paste = (text) => {
-      const lines = text.trim().split(/\r?\n/).map((l) => l.split(/\t|,/).map((c) => c.trim())).filter((l) => l.some(Boolean));
-      if (!lines.length) return;
-      const titled = lines[0].some((c) => c && !Number.isFinite(Number(c)));
-      let columns = titled ? lines.shift() : spec.columns.concat(Array(Math.max(0, lines[0].length - spec.columns.length)).fill(""));
-      const id = titled ? columns.findIndex((c) => /^id$/i.test(c)) : -1, trim = (r) => id < 0 ? r : r.filter((_, i) => i !== id);
-      spec.columns = trim(columns); spec.rows = lines.map(trim).slice(0, 500); keep(); summary(); redraw();
+    const trouble = h("p", {class:"problem",role:"alert",hidden:true});
+    const report = error => { trouble.hidden = false; trouble.textContent = error.message; };
+    const clear = () => { trouble.hidden = true; trouble.textContent = ""; };
+    const paste = text => {
+      try {
+        Object.assign(spec, parseSweepTable(text, spec.columns));
+        clear(); keep(); summary(); redraw();
+      } catch (error) { report(error); }
     };
     const redraw = () => {
-      const grid = h("table", { class: "cases", onpaste: (e) => { const t = e.clipboardData.getData("text"); if (/[\t\n]/.test(t.trim())) { e.preventDefault(); paste(t); } } },
+      const grid = h("table", { class: "cases", onpaste: (e) => { const t = e.clipboardData.getData("text"); if (/[\t\r\n,]/.test(t.trim())) { e.preventDefault(); paste(t); } } },
         h("thead", {}, h("tr", {}, h("th", { class: "n" }, "Case"), spec.columns.map((c, i) => h("th", {}, h("input", { value: c, "aria-label": `Parameter ${i + 1} name`, placeholder: "alpha", spellcheck: "false", style: `min-width:${Math.max(9, c.length + 4)}ch`, oninput: (e) => { spec.columns[i] = e.target.value; keep(); } }))), h("th", {}, h("button", { type: "button", onclick: () => { spec.columns.push(""); spec.rows.forEach((r) => r.push("")); keep(); redraw(); box.querySelectorAll("th input")[spec.columns.length - 1].focus(); } }, "Add a parameter")))),
         h("tbody", {}, spec.rows.map((row, r) => h("tr", {}, h("td", { class: "n" }, r), spec.columns.map((c, i) => h("td", {}, h("input", { value: row[i] ?? "", inputmode: "decimal", "aria-label": `Case ${r}, ${c || "parameter " + (i + 1)}`, oninput: (e) => { row[i] = e.target.value; keep(); } }))), h("td", {}, h("button", { type: "button", "aria-label": `Remove case ${r}`, onclick: () => { spec.rows.splice(r, 1); keep(); summary(); redraw(); } }, "Remove"))))));
-      const csv = h("input", { type: "file", accept: ".csv,text/csv", class: "sr", tabindex: "-1", onchange: async () => csv.files[0] && paste(await csv.files[0].text()) });
-      box.replaceChildren(h("div", {}, h("h2", {}, "Cases"), h("p", { class: "quiet" }, "One row per case, one column per global parameter in your .sim. Rename alpha to the parameter you want, or add more. Names must match the .sim exactly, including capital letters. You can paste straight from a spreadsheet.")), h("div", { class: "scroll", style: "max-height:420px;overflow:auto" }, grid),
-        h("div", { class: "row" }, h("button", { type: "button", onclick: () => { spec.rows.push([...(spec.rows.at(-1) || spec.columns.map(() => ""))]); keep(); summary(); redraw(); box.querySelector("tbody tr:last-child input")?.focus(); } }, "Add a case"), h("button", { class: "link", type: "button", onclick: ranges }, "Build from ranges"), h("button", { class: "link", type: "button", onclick: () => csv.click() }, "Open a CSV file"), csv, spec.columns.length > 1 && h("button", { class: "link", type: "button", onclick: () => { spec.columns.pop(); spec.rows.forEach((r) => r.length = spec.columns.length); keep(); redraw(); } }, "Remove last parameter")));
+      const csv = h("input", { type: "file", accept: ".csv,text/csv", class: "sr", tabindex: "-1", onchange: async () => { try { if(csv.files[0]) paste(await csv.files[0].text()); } catch(error) { report(error); } finally { csv.value = ""; } } });
+      box.replaceChildren(h("div", {}, h("h2", {}, "Cases"), h("p", { class: "quiet" }, "One row per case, one column per numeric global parameter. Use its exact .sim name and display units. Paste from a spreadsheet or build ranges.")), h("div", { class: "scroll", style: "max-height:420px;overflow:auto" }, grid), trouble,
+        h("div", { class: "row" }, h("button", { type: "button", onclick: () => { if(spec.rows.length >= MAX_CASES) return report(new Error("The limit is 500 cases. Split the sweep into smaller runs.")); clear(); spec.rows.push([...(spec.rows.at(-1) || spec.columns.map(() => ""))]); keep(); summary(); redraw(); box.querySelector("tbody tr:last-child input")?.focus(); } }, "Add a case"), h("button", { class: "link", type: "button", onclick: ranges }, "Build from ranges"), h("button", { class: "link", type: "button", onclick: () => csv.click() }, "Open a CSV file"), csv, spec.columns.length > 1 && h("button", { class: "link", type: "button", onclick: () => { spec.columns.pop(); spec.rows.forEach((r) => r.length = spec.columns.length); keep(); redraw(); } }, "Remove last parameter")));
     };
     async function ranges() {
       const made = await ask("Build cases from ranges", (close) => {
         const area = h("textarea", { rows: 4, placeholder: "alpha = -4 to 20 by 4\nbeta = 0, -7" }), trouble = h("p", { class: "problem", role: "alert" });
-        return [h("p", {}, "One parameter per line. You get a case for every combination."), field("Ranges", area, "Write a range as \u201c-4 to 20 by 4\u201d, or list the values with commas."), trouble,
+        return [h("p", {}, "One parameter per line. You get a case for every combination."), field("Ranges", area, "Write a range as \u201c-4 to 20 by 4\u201d, \u201c20 to 0 by -5\u201d, or list the values with commas."), trouble,
           h("div", { class: "row" }, h("button", { class: "primary", type: "button", onclick: () => { try { close(combine(area.value)); } catch (e) { trouble.textContent = e.message; } } }, "Make the cases"), h("button", { type: "button", onclick: () => close() }, "Cancel"))];
       });
-      if (made) { spec.columns = made.columns; spec.rows = made.rows; keep(); summary(); redraw(); }
+      if (made) { spec.columns = made.columns; spec.rows = made.rows; clear(); keep(); summary(); redraw(); }
     }
     redraw();
     return box;
   }
 
   function stageTable() {
-    const box = h("div", { class: "stack", "data-field": "stages" }), redraw = () => box.replaceChildren(h("div", {}, h("h2", {}, "Angle stages"), h("p", { class: "quiet" }, "Each stage starts from the one before. These angles replace the alpha column above. QCR is a turbulence option that suits high angles.")), h("div", { class: "scroll" }, h("table", { class: "cases", style: "width:auto" }, h("thead", {}, h("tr", {}, ["Stage", "Angle (degrees)", "Iterations", "QCR", ""].map((t) => h("th", { style: "padding:8px 12px" }, t)))),
-      h("tbody", {}, spec.stages.map((row, r) => h("tr", {}, h("td", { class: "n" }, r + 1), [0, 1].map((i) => h("td", {}, h("input", { type: "number", step: "any", value: String(row[i]), "aria-label": `Stage ${r + 1} ${i ? "iterations" : "angle"}`, oninput: (e) => { row[i] = Number(e.target.value); keep(); summary(); } }))), h("td", { style: "padding:0 16px" }, h("input", { type: "checkbox", checked: row[2], "aria-label": `Stage ${r + 1} QCR`, onchange: (e) => { row[2] = e.target.checked; keep(); } })), h("td", {}, spec.stages.length > 1 && h("button", { type: "button", "aria-label": `Remove stage ${r + 1}`, onclick: () => { spec.stages.splice(r, 1); keep(); summary(); redraw(); } }, "Remove"))))))),
-      h("button", { type: "button", onclick: () => { const last = spec.stages.at(-1); spec.stages.push([last[0] + 5, last[1], last[2]]); keep(); summary(); redraw(); } }, "Add a stage"));
+    const box = h("div", { class: "stack", "data-field": "stages" }), redraw = () => box.replaceChildren(h("div", {}, h("h2", {}, "Stages"), h("p", { class: "quiet" }, "Each stage starts from the previous solution, using the same mesh. Change only parameters that do not require remeshing. Stage values override this parameter's case-table value during solving."),
+      field("Staged parameter", text("stage_parameter", {placeholder:"Exact parameter name"}), "Exact global parameter name; enter values in its display units.", "stage_parameter"),
+      tick("stage_switch_model", "Set SST Linear / QCR per stage", "Turn off to retain the constitutive model in the .sim. SST K-omega is required when enabled.", true)), h("div", { class: "scroll" }, h("table", { class: "cases", style: "width:auto" }, h("thead", {}, h("tr", {}, ["Stage", "Parameter value", "Iterations", ...(spec.stage_switch_model ? ["QCR"] : []), ""].map((t) => h("th", { style: "padding:8px 12px" }, t)))),
+      h("tbody", {}, spec.stages.map((row, r) => h("tr", {}, h("td", { class: "n" }, r + 1), [0, 1].map((i) => h("td", {}, h("input", { type: "number", step: i ? 1 : "any", min: i ? 1 : undefined, value: String(row[i] ?? ""), "aria-label": `Stage ${r + 1} ${i ? "iterations" : "parameter value"}`, oninput: (e) => { row[i] = e.target.value === "" ? null : Number(e.target.value); keep(); summary(); } }))), spec.stage_switch_model && h("td", { style: "padding:0 16px" }, h("input", { type: "checkbox", checked: row[2], "aria-label": `Stage ${r + 1} QCR`, onchange: (e) => { row[2] = e.target.checked; keep(); } })), h("td", {}, spec.stages.length > 1 && h("button", { type: "button", "aria-label": `Remove stage ${r + 1}`, onclick: () => { spec.stages.splice(r, 1); keep(); summary(); redraw(); } }, "Remove"))))))),
+      h("button", { type: "button", onclick: () => { if (spec.stages.length >= 500) return; const last = spec.stages.at(-1); spec.stages.push([last[0], last[1], last[2]]); keep(); summary(); redraw(); } }, "Add a stage"));
     redraw();
     return box;
   }
@@ -237,7 +250,7 @@ export function newRunView(main, _, app) {
       field("Time limit in hours (walltime)", num("hours", { min: 1, step: 1 }), "If it needs longer, it continues in a new job.", "hours"),
       field("Computers (nodes)", num("nodes", { min: 1, step: 1 }), null, "nodes"),
       field("Cores (tasks per node)", num("cores", { min: 1, step: 1 }), "On each computer.", "cores"),
-      field("Memory per core in MB", num("memory", { min: 256, step: 256 }), "7,500 fits a standard computer with 24 cores.", "memory"),
+      field("Memory per core in MB", num("memory", { min: 256, max: 262144, step: 1 }), "7,500 fits a standard computer with 24 cores.", "memory"),
       table() && field("Cases at once", num("at_once", { min: 1, step: 1 }), "How many cases run side by side.", "at_once")));
     computer.addEventListener("input", () => { summary(); again(); });
     const foldNote = h("small", { class: "fold-note" });
@@ -252,13 +265,13 @@ export function newRunView(main, _, app) {
     noteFold();
     check();
     return [heading("Check and submit"),
-      spec.kind === "sweep" && spec.rows.length > 1 && h("fieldset", {}, h("legend", {}, "How many cases?"), [[true, "Only the first case, as a test", `Best for a new model. If it works, one click runs all ${spec.rows.length}.`], [false, `All ${spec.rows.length} cases`, "For a model you've already run this way."]].map(([v, t, n]) => h("label", { class: "choice" }, h("input", { type: "radio", name: "test", checked: testOnly === v, onchange: () => { testOnly = v; keep(); summary(); nameButton(); again(); } }), h("span", {}, h("b", {}, t), h("small", {}, n))))),
-      h("fieldset", {}, h("legend", {}, "Queue (QOS)"), h("div", { class: "choices" }, queue("embers", "Free", "PACE can interrupt the run to make room for paid work. It then continues by itself from its last save point."), queue("inferno", "Paid", "PACE doesn't interrupt it. The cost goes to the team's account.")), charge),
+      table() && spec.rows.length > 1 && h("fieldset", {}, h("legend", {}, "How many cases?"), [[true, "Only the first case, as a test", `Best for a new model. If it works, one click runs all ${spec.rows.length}.`], [false, `All ${spec.rows.length} cases`, "For a model you've already run this way."]].map(([v, t, n]) => h("label", { class: "choice" }, h("input", { type: "radio", name: "test", checked: testOnly === v, onchange: () => { testOnly = v; keep(); summary(); nameButton(); again(); } }), h("span", {}, h("b", {}, t), h("small", {}, n))))),
+      h("fieldset", {}, h("legend", {}, "Queue (QOS)"), h("div", { class: "choices" }, queue("embers", "Free", "PACE can interrupt the run to make room for paid work. Pace can continue from an available checkpoint."), queue("inferno", "Paid", "PACE doesn't interrupt it. The cost goes to the team's account.")), charge),
       computer, field("Email me at", text("email", { type: "email", onchange: again }), "PACE writes when the run ends.", "email"),
       expert, h("div", {}, h("h2", { style: "margin-bottom:10px" }, "Checks"), list), trouble,
       h("div", { class: "steps-end" }, submitButton, h("button", { type: "button", onclick: () => go(1) }, "Back"))];
   }
-  const testing = () => spec.kind === "sweep" && testOnly && spec.rows.length > 1;
+  const testing = () => table() && testOnly && spec.rows.length > 1;
   const payload = () => ({ ...spec, rows: testing() ? spec.rows.slice(0, 1) : spec.rows, planned: testing() ? spec.rows : [] });
   function ready() { submitButton.disabled = !checked || checked.some((i) => i.state === "stop") || (spec.queue === "inferno" && !paid); }
   let round = 0;
@@ -281,7 +294,7 @@ export function newRunView(main, _, app) {
   const markQuietly = (problem) => form.querySelector(`[data-field="${CSS.escape(problem.detail)}"]`)?.setAttribute("aria-invalid", "true");
   async function submit() {
     if (submitButton.disabled) return;
-    const result = await working(submitButton, trouble, () => api("/runs", { ...payload(), paid_ok: paid }).catch((p) => { if (!(p.code === "field" && markField(form, p))) throw p; }));
+    const result = await working(submitButton, trouble, () => api("/runs", { ...payload(), paid_ok: paid, request_id: id }).catch((p) => { if (!(p.code === "field" && markField(form, p))) throw p; }));
     if (!result) return;
     sessionStorage.removeItem("pace-draft");
     location.hash = `#/runs/${result.run}`;
@@ -314,24 +327,3 @@ export function newRunView(main, _, app) {
   return () => { unhook(); clearTimeout(checking); round++; document.body.classList.remove("on-new"); claim(null); };
 }
 
-/** "alpha = -4 to 20 by 4" lines -> every combination. */
-export function combine(text) {
-  const axes = text.split(/\r?\n/).filter((l) => l.trim()).map((line) => {
-    const m = line.match(/^\s*([^=:]+?)\s*[=:]\s*(.+?)\s*$/);
-    if (!m) throw new Error(`Write \u201c${line.trim()}\u201d as a name, an equals sign, then values`);
-    const range = m[2].match(/^(-?[\d.]+)\s*to\s*(-?[\d.]+)\s*by\s*([\d.]+)$/i);
-    let values;
-    if (range) {
-      const [a, b, by] = range.slice(1).map(Number);
-      if (!(by > 0) || b < a) throw new Error(`The range for ${m[1]} needs to go up by a positive step`);
-      values = Array.from({ length: Math.floor((b - a) / by + 1e-9) + 1 }, (_, i) => String(+(a + i * by).toPrecision(12)));
-    } else values = m[2].split(/[,\s]+/).filter(Boolean);
-    if (!values.length || values.some((v) => !Number.isFinite(Number(v)))) throw new Error(`${m[1]} has a value that isn't a number`);
-    return [m[1], values];
-  });
-  if (!axes.length) throw new Error("Write at least one parameter");
-  if (axes.reduce((n, [, v]) => n * v.length, 1) > 500) throw new Error("That makes more than 500 cases. Use fewer values.");
-  let rows = [[]];
-  for (const [, values] of axes) rows = rows.flatMap((r) => values.map((v) => [...r, v]));
-  return { columns: axes.map(([n]) => n), rows };
-}

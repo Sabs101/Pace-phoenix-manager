@@ -193,17 +193,9 @@ button:disabled, button:disabled:hover { background: var(--ahead); border-color:
 .lines { font: 13px/1.7 var(--mono); white-space: pre; overflow: auto; max-height: 384px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 10px 0; tab-size: 4; }
 .plot { position: relative; }
 .plot svg { display: block; width: 100%; height: auto; touch-action: pan-y; }
-.plot text { font: 13px var(--face); fill: var(--ink-2); }
+
 .plot .grid { stroke: var(--ahead); }
 .plot .rule { stroke: var(--ink); stroke-dasharray: 3 3; }
-.legend { display: flex; flex-wrap: wrap; gap: 0 18px; margin-bottom: 6px; }
-.legend label { display: inline-flex; align-items: center; gap: 7px; min-height: 28px; font-size: 14px; cursor: pointer; }
-.legend input { position: absolute; opacity: 0; width: 1px; height: 1px; }
-.legend i { width: 20px; height: 4px; background: var(--c); }
-.legend input:not(:checked) ~ * { opacity: .45; }
-.legend input:not(:checked) ~ span { text-decoration: line-through; }
-.legend input:focus-visible ~ span { outline: 3px solid var(--blue); outline-offset: 2px; }
-.legend b { font: 600 13px var(--mono); min-width: 5.4em; }
 
 .notice { border: 2px solid var(--ink); padding: 20px 24px 22px; }
 .notice > * + * { margin-top: 8px; }
@@ -342,3 +334,48 @@ dialog .lines { max-height: 60vh; }
 }
 @media (min-width: 861px) { .only-narrow, .run > div:has(> .only-narrow:only-child) { display: none; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: .01ms !important; animation-duration: 1.6s !important; } }
+
+/* Run review: keep the engineering data front and centre. */
+.solver-work { min-width: 0; display: grid; gap: 20px; }
+.solver-log { border-top: 1px solid var(--line); padding-top: 12px; }
+.solver-log summary { font-size: 17px; font-weight: 600; cursor: pointer; padding: 6px 0; }
+.solver-log[open] summary { margin-bottom: 12px; }
+.solver-log .lines { max-height: 360px; }
+.plot-paper { border: 1px solid #cbd2da; background: white; color: #222d39; overflow: hidden; }
+.plot-surface { background: white; overflow: hidden; }
+.plot-surface svg { width: 100%; height: auto; touch-action: pan-y; }
+.plot-surface svg text { font-family: Arial, sans-serif; }
+.plot-tools, .plot-selects { display:flex; flex-wrap:wrap; align-items:center; gap: 6px 10px; }
+.plot-tools { margin-bottom: 8px; }
+.plot-tools .plot-button, .plot-actions button, .plot-selects select { min-height: 32px; font-size: 14px; padding: 5px 10px; width: auto; max-width:100%; }
+.plot-actions { margin-top: 10px; }
+@media (min-width: 861px) {
+  .runs { grid-template-columns: clamp(240px, 22vw, 310px) minmax(0, 1fr); }
+  .runs > aside { padding: 26px 20px 32px var(--side); }
+  .run { padding-top: 26px; gap: 20px; }
+}
+
+.transfer-error { color: var(--red-deep); overflow-wrap: anywhere; }
+
+
+
+/* Original exported pictures remain independent of the app's dark/light theme. */
+.plot-source { margin-bottom: 14px; gap: 8px 12px; }
+.plot-source button { min-height: 32px; padding: 5px 10px; font-size: 14px; }
+.plot-source .selected-source { border-color: var(--blue); color: var(--blue); }
+.native-plot { margin: 0; width: 100%; }
+.native-plot img { display: block; max-width: 100%; height: auto; margin-inline: auto; }
+.native-plot a { display: block; background: #fff; }
+.completed-saves summary { cursor: pointer; font-size: 14px; font-weight: 600; padding: 8px 0; }
+.saves { max-height: 30vh; overflow-y: auto; }
+
+.live-chart-tabs { flex-wrap: wrap; gap: 8px 16px; }
+.live-chart-tabs button { font-size: 18px; }
+.live-chart-head { align-items: center; }
+.chart-legend-item { cursor: pointer; }
+.chart-legend-item:focus-visible rect { stroke: #176d88; stroke-width: 2; }
+.chart-values { margin-top: 5px; font-size: 12px; color: var(--ink-2); }
+.chart-values summary { cursor: pointer; }
+.chart-readings { display:flex; flex-wrap:wrap; gap:4px 14px; padding:6px 0; }
+.chart-reading-value { font-family:var(--mono); }
+.chart-iteration { flex-basis:100%; }

@@ -1,3 +1,0 @@
-[server]
-# Largest file the File Manager upload accepts, in MB
-maxUploadSize = 2048

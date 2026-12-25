@@ -27,13 +27,22 @@ export function filesView(main, parts) {
     const cases = data.items.some((i) => i.folder && /^case_\d+$/.test(i.name)) && path && !path.startsWith("pace_runs");
     body.replaceChildren(...[cases && h("div", { class: "notice calm" }, h("h3", {}, "This looks like a results folder"), h("p", {}, "Add it to your runs to see its plots, logs and results."), h("div", { class: "row" }, h("button", { type: "button", onclick: (e) => working(e.currentTarget, trouble, async () => { location.hash = "#/runs/" + (await api("/adopt", { folder: path })).run; }) }, "Add to my runs"))),
       data.items.length ? h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", { class: "num" }, "Size"), h("th", {}, "Changed"), h("th", {}, h("span", { class: "sr" }, "Actions")))),
-        h("tbody", {}, data.items.map((i) => { const full = (path ? path + "/" : "") + i.name; return h("tr", {}, h("td", { style: "overflow-wrap:anywhere" }, i.folder ? h("a", { href: to(full) }, i.name + "/") : i.name), h("td", { class: "num" }, i.folder ? "" : size(i.size)), h("td", {}, when(i.changed)),
-          h("td", {}, h("div", { class: "row", style: "justify-content:flex-end;flex-wrap:nowrap" }, copyButton(i.name, `the name ${i.name}`, "Copy name"), !i.folder && /\.sim$/i.test(i.name) && h("button", { class: "link", type: "button", onclick: () => { useDraft({ sim: full }); location.hash = "#/new"; } }, "Use in a new run"),
-            !i.folder && h("a", { href: `/api/download?path=${encodeURIComponent(full)}`, download: i.name, style: "font-size:15px" }, "Download"), !i.folder && h("button", { class: "link danger", type: "button", "aria-label": `Delete ${i.name}`, onclick: () => remove(full, i) }, "Delete")))); })))) : h("p", { class: "quiet" }, "This folder is empty.")].filter(Boolean));
+        h("tbody", {}, data.items.map((i) => { const full = (path ? path + "/" : "") + i.name; return h("tr", {}, h("td", { style: "overflow-wrap:anywhere" }, i.folder ? h("a", { href: to(full) }, i.name + "/") : i.name + (i.link ? " (link)" : "")), h("td", { class: "num" }, i.folder ? "" : size(i.size)), h("td", {}, when(i.changed)),
+          h("td", {}, h("div", { class: "row", style: "justify-content:flex-end;flex-wrap:nowrap" }, copyButton(i.name, `the name ${i.name}`, "Copy name"), !i.folder && !i.link && /\.sim$/i.test(i.name) && h("button", { class: "link", type: "button", onclick: () => { useDraft({ sim: full }); location.hash = "#/new"; } }, "Use in a new run"),
+            !i.folder && !i.link && h("a", { href: `/api/download?path=${encodeURIComponent(full)}`, download: i.name, style: "font-size:15px" }, "Download"), !i.protected && h("button", { class: "link danger", type: "button", "aria-label": `Delete ${i.name}`, onclick: (e) => remove(full, i, e.currentTarget) }, i.folder ? "Delete folder" : i.link ? "Delete link" : "Delete")))); })))) : h("p", { class: "quiet" }, "This folder is empty.")].filter(Boolean));
   }
-  async function remove(full, item) {
-    if (!await confirm(`Delete ${item.name}?`, `This permanently deletes ${size(item.size)} from PACE. It can't be undone.`, "Delete the file", "Keep it")) return;
-    try { await api("/files/delete", { path: full }); announce(`${item.name} deleted`); trouble.replaceChildren(); await load(); } catch (problem) { trouble.replaceChildren(problemBox(problem)); }
+  async function remove(full, item, button) {
+    const kind = item.folder ? "folder" : item.link ? "link" : "file";
+    const warning = item.folder
+      ? `This permanently deletes “${full}” and ALL files and subfolders inside it, including simulations, meshes, autosaves and results. This cannot be undone. Save anything you need first.`
+      : item.link ? `This removes the shortcut “${full}”, not the folder it points to.`
+      : `This permanently deletes ${size(item.size)} from PACE. It can't be undone.`;
+    if (!await confirm(`Delete ${item.name}?`, warning, item.folder ? "Delete folder and contents" : `Delete the ${kind}`, "Keep it")) return;
+    await working(button, trouble, async () => {
+      await api("/files/delete", { path: full, kind, ...(item.folder ? {confirmed_path: full} : {}) });
+      announce(`${item.name} deleted`);
+      await load();
+    });
   }
   const copyPath = h("span", {});
   const crumbs = h("nav", { class: "path-crumbs", "aria-label": "Folder" }, h("a", { href: "#/files" }, "Scratch folder"), parts.map((p, i) => [h("span", { "aria-hidden": "true" }, "/"), i === parts.length - 1 ? h("b", { "aria-current": "page" }, p) : h("a", { href: to(parts.slice(0, i + 1).join("/")) }, p)]));
@@ -47,9 +56,10 @@ export function presetsView(main) {
   const body = h("div", {}, h("p", { class: "quiet" }, "Loading presets."));
   main.append(h("div", { class: "page" }, h("h1", {}, "Team presets"), h("p", {}, "Ready-made settings for common runs. Pick one, add your file, and change whatever you need."), body,
     h("p", { class: "quiet" }, "To add one, set up a new run and open More settings on the last step, and choose Save these settings as a team preset. Everyone gets it once the presets folder is on GitHub.")));
-  api("/presets").then(({ presets }) => body.replaceChildren(presets.length ? h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Preset"), h("th", {}, "What it does"), h("th", {}, h("span", { class: "sr" }, "Use")))),
+  const load = () => api("/presets").then(({ presets }) => body.replaceChildren(presets.length ? h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Preset"), h("th", {}, "What it does"), h("th", {}, h("span", { class: "sr" }, "Use")))),
     h("tbody", {}, presets.map((p) => h("tr", {}, h("td", {}, h("b", {}, p.name)), h("td", {}, p.description), h("td", { class: "num" }, h("button", { type: "button", "aria-label": `Use ${p.name}`, onclick: () => { useDraft(p.spec, p.name); location.hash = "#/new"; } }, "Use")))))))
     : h("p", {}, "No presets yet."))).catch((problem) => body.replaceChildren(problemBox(problem)));
+  load();
 }
 
 export function settingsView(main, _, app) {

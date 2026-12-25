@@ -78,7 +78,6 @@ export function connectView(main, app) {
       h("p", {}, "Bring a STAR-CCM+ file. This app sends it to Georgia Tech's supercomputer, shows you how it's going, and brings the solved file back."),
       pathLine([{ label: "Connect", share: 1 }, { label: "New run", share: 1 }, { label: "Watch it solve", share: 1 }, { label: "Save the result", share: 1 }], 0.5)),
     form));
-  look();
   (username.value ? password : username).focus();
-  return repeat(6, look);
+  return repeat(6, look, true);
 }

@@ -32,7 +32,7 @@ KNOWN = [
      "Something the run needs isn't in the .sim",
      "STAR-CCM+ looked up a named item, such as a mesh operation or parameter, and didn't find it.",
      "Compare the name in the log line below with the names in your simulation tree. Capital letters matter."),
-    (r"\[pace\] CSV column '[^']+' matches no global parameter",
+    (r"(?:\[pace\] )?CSV column '[^']+' matches no global parameter",
      "A column in your case table isn't in the .sim",
      "The case stopped before solving, because it would have used the value saved in the file instead of yours.",
      "Rename the column to match the global parameter exactly. Capital letters matter."),
@@ -60,7 +60,7 @@ KNOWN = [
     (r"ClassNotFoundException",
      "One of the run's scripts was damaged",
      "A macro was empty or only partly uploaded.",
-     "Start the run again. The app sends fresh copies each time."),
+     "Use these settings for a new run, or restore the missing macro before restarting."),
     (r"Cannot open file|sim file is missing or empty",
      "The .sim file couldn't be opened",
      "It may have been moved, deleted or only partly uploaded.",
@@ -68,12 +68,16 @@ KNOWN = [
     (r"lost communication|Connection reset|NODE_FAIL",
      "A PACE computer dropped out",
      "The machine running the case failed. It wasn't caused by your setup.",
-     "Start it again. It continues from its last save point."),
+     "Start it again if the case is idle. The app will try an available checkpoint; otherwise it may start from the beginning."),
+    (r"(?i:host file[^\n]*(?:cannot be found|not found)|machinefile generation failed|cannot create shared machinefile|invalid SLURM_NTASKS|machinefile is empty)",
+     "STAR-CCM+ could not use the Slurm machine file",
+     "The parallel solver could not read its host list or the allocation did not return the expected ranks. Older Pace scripts placed the file in node-local /tmp.",
+     "Use the updated Pace app and Start again from the last checkpoint. The new launcher creates the host list on shared scratch. If it still fails, send the log to PACE support."),
     # "Cannot evaluate expression" is left out on purpose: healthy runs print it too.
 ]
 
 # Running the same thing again can't help with any of these.
-IN_THE_FILE = {"There's nothing to solve in this file", "Something the run needs isn't in the .sim",
+IN_THE_FILE = {"One of the run's scripts was damaged", "There's nothing to solve in this file", "Something the run needs isn't in the .sim",
                "The surface mesh settings don't work together", "The solver stopped before doing any work", "The .sim file couldn't be opened"}
 IN_THE_SETTINGS = {"A column in your case table isn't in the .sim", "The solution became unstable", "The mesh couldn't be split across the cores",
                    "That STAR-CCM+ version isn't on PACE"}
@@ -86,12 +90,12 @@ def _fix(title):
 
 _STATES = {
     "TIMEOUT": ("The run hit its time limit", "It needed longer than the time you gave it.",
-                "Start it again with a longer time limit. It continues from its last save point."),
+                "Start it again with a longer time limit. Recovery requires an available checkpoint."),
     "PREEMPTED": ("The free queue interrupted this run too many times", "PACE gave its computers to paid work.",
-                  "Start it again later. It continues from its last save point."),
+                  "Start it again later. Recovery requires an available checkpoint."),
     "OUT_OF_MEMORY": KNOWN[3][1:],
     "NODE_FAIL": ("A PACE computer dropped out", "The machine running the case failed. It wasn't caused by your setup.",
-                  "Start it again. It continues from its last save point."),
+                  "Start it again if the case is idle. The app will try an available checkpoint; otherwise it may start from the beginning."),
 }
 
 
@@ -110,7 +114,7 @@ def explain(log, job_state=""):
     if job_state in _STATES:
         title, why, todo = _STATES[job_state]
         return {"title": title, "why": why, "next": todo, "line": "", "known": True, "fix": "again"}
-    errors = [l.strip() for l in log.splitlines() if re.search(r"\berror\b|exception", l, re.I)]
+    errors = [l.strip() for l in log.splitlines() if re.search(r"\berror\b|exception", l, re.I) and not re.search(r"Design Simcenter STAR-CCM\+ simulation completed", l, re.I)]
     return {"title": "The case stopped with an error the app doesn't recognize",
             "why": "The last error in the log is shown below." if errors else "The log doesn't name an error.",
             "next": "Read the latest lines, or send the log to a teammate who knows STAR-CCM+.",

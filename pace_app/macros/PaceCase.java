@@ -34,8 +34,12 @@ public class PaceCase extends StarMacro {
     } else {
       if (yes(cfg, "update_parameters")) {
         stage("parameters");
-        play("UpdateParamsaoasweep.java");
+        File parameterOK = new File(dir, "parameter_update_ok.flag");
+        parameterOK.delete();
         checkColumns();
+        play("UpdateParamsaoasweep.java");
+        if (!parameterOK.isFile()) throw new RuntimeException("Parameter update did not complete");
+        parameterOK.delete();
       }
       if (yes(cfg, "mesh")) {
         stage("meshing");

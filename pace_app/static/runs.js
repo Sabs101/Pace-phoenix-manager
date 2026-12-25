@@ -1,10 +1,12 @@
 // Your runs: the list on the left, the open run on the right.
 import { announce, api, ask, confirm, copyButton, count, duration, field, h, markField, problemBox, repeat, size, when, working } from "./lib.js";
-import { pathLine, plot, savePicture } from "./drawing.js";
+import { pathLine } from "./drawing.js";
+import { livePlotPart } from "./live-plots.js";
 import { saveDialog } from "./saves.js";
+import { plotViewer } from "./plot-viewer.js";
 import { useDraft } from "./new.js";
 
-const ACTIVE = ["queued", "starting", "meshing", "solving", "saving", "restarting"];
+import { ACTIVE, stopTarget, recoveryText, canRestart } from "./run-controls.js";
 const seen = {
   all: () => { try { return JSON.parse(localStorage.getItem("pace-seen")) || {}; } catch { return {}; } },
   is: (run) => seen.all()[run.id] === run.state,
@@ -38,6 +40,17 @@ export function runsView(main, [runId, caseId], app) {
       aside.hidden = true;
       return;
     }
+    if (aside.hidden) {
+      aside.hidden = false;
+      main.querySelector(".runs").classList.remove("none");
+      aside.append(others);
+      list.dataset.key = "";
+      if (!runId && !narrow()) { location.replace(`#/runs/${data.runs[0].id}`); return; }
+      if (!runId) {
+        main.querySelector(".runs").classList.remove("open");
+        detail.replaceChildren();
+      }
+    }
     // Leave the list alone unless something in it changed, and keep the keyboard where it was.
     const key = JSON.stringify([runId, data.runs.map((r) => [r.id, r.name, r.state, r.label, r.progress, r.minutes_left, seen.is(r)])]);
     for (const r of data.runs) rows[r.id] = r.state;
@@ -61,13 +74,12 @@ export function runsView(main, [runId, caseId], app) {
   const agree = (state) => { if (rows[runId] !== undefined && rows[runId] !== state) loadList(true); };
   if (runId) stops.push(openRun(detail, runId, caseId, app, agree));
   else detail.append(h("p", { class: "quiet" }, narrow() ? "" : "Loading your runs."));
-  loadList();
-  stops.push(repeat(15, () => loadList()));
+  stops.push(repeat(15, () => loadList(), true));
   return () => { left = true; stops.forEach((stop) => stop()); };
 }
 
 const remaining = (minutes) => minutes < 1 ? "Less than a minute left" : `About ${duration(minutes)} left`;
-const meter = (progress, state) => h("div", { class: "meter" + (["failed", "stopped"].includes(state) ? " halt" : ""), role: "progressbar", "aria-valuenow": Math.round(progress * 100), "aria-valuemin": 0, "aria-valuemax": 100, "aria-label": "Progress" }, h("i", { style: `width:${Math.max(progress * 100, 0)}%` }));
+const meter = (progress, state) => h("div", { class: "meter" + (["failed", "stopped", "unknown", "incomplete"].includes(state) ? " halt" : ""), role: "progressbar", "aria-valuenow": Math.round(progress * 100), "aria-valuemin": 0, "aria-valuemax": 100, "aria-label": "Progress" }, h("i", { style: `width:${Math.max(progress * 100, 0)}%` }));
 
 const empty = () => h("div", { class: "empty" }, h("h1", {}, "No runs yet"),
   h("p", {}, "Start with a STAR-CCM+ .sim file from your laptop. It goes to the supercomputer, gets meshed and solved, and is then ready to save back here."),
@@ -89,7 +101,7 @@ function otherJobs(box, groups) {
 
 // ------------------------------------------------------------------ one run
 function openRun(root, runId, caseId, app, changed) {
-  const slots = new Map(), view = { tab: "residuals", residuals: { hidden: new Set(), last: 0 }, forces: { hidden: new Set(), last: 0 } };
+  const slots = new Map(), view = { tab: "residuals", charts: new Map() };
   let run = null, loadedCase = null, lastState = "", left = false, saving = [], parts = null, updated = null;
 
   /** Redraw one part of the page only when what it shows has changed, keeping keyboard focus. */
@@ -102,6 +114,7 @@ function openRun(root, runId, caseId, app, changed) {
     const focus = place.el.contains(document.activeElement) ? document.activeElement.dataset.key : null;
     const built = [build()].flat().filter(Boolean);
     place.el.hidden = !built.length;
+    for (const child of place.el.children) child.dispose?.();
     place.el.replaceChildren(...built);
     if (focus) place.el.querySelector(`[data-key="${focus}"]`)?.focus();
   }
@@ -137,10 +150,10 @@ function openRun(root, runId, caseId, app, changed) {
     slot("crumbs", [many, c?.case, run.cases.length], () => [
       h("a", { class: "only-narrow", href: "#/runs" }, "All runs"),
       many && c && caseLinks(run, c.case)]);
-    slot("head", [subject.state, subject.minutes_left, subject.label, subject.results, run.cases.map((x) => x.state), loadedCase?.failure?.fix, home(c)], () => head(many, c));
+    slot("head", [subject.state, subject.minutes_left, subject.label, subject.results, subject.checkpoint, run.cases.map((x) => [x.state, x.checkpoint]), loadedCase?.failure?.fix, home(c)], () => head(many, c));
     if (c) slot("path", [c.state, c.progress, c.iteration, c.stage, home(c)], () => casePath(run, c, home(c)));
     else slot("path", [run.progress, run.state], () => meter(run.progress, run.state));
-    slot("notice", [subject.state, loadedCase?.failure, c?.restarts, loadedCase?.ignored], () => notice(c));
+    slot("notice", [subject.state, loadedCase?.failure, c?.restarts, c?.checkpoint, c?.watcher_missing, loadedCase?.ignored], () => notice(c));
     if (!c) { slot("cases", run.cases, () => caseTable(run)); return; }
     work();
     slot("numbers", loadedCase.reports, () => numbers(loadedCase.reports));
@@ -150,21 +163,21 @@ function openRun(root, runId, caseId, app, changed) {
   function home(c) {
     if (!c || c.state !== "finished") return null;
     if (run.saved?.[c.case]) return 1;
-    const t = saving.find((x) => x.run === runId && x.cases.includes(c.case) && x.solved);
+    const t = [...saving].reverse().find((x) => x.run === runId && x.cases.includes(c.case) && x.solved);
     return !t ? 0 : t.state === "finished" ? 1 : t.total ? Math.min(.97, t.done / t.total) : 0;
   }
 
   function head(many, c) {
     const ready = (c ? [c] : run.cases).flatMap((x) => x.results || []), bytes = ready.reduce((n, f) => n + f.size, 0);
-    const live = run.cases.some((x) => ACTIVE.includes(x.state)), again = (c ? [c] : run.cases).filter((x) => ["failed", "stopped"].includes(x.state)).map((x) => x.case);
+    const stopChoice = stopTarget(run, c), again = (c ? [c] : run.cases).filter(x => canRestart(run,x)).map(x => x.case);
     return h("header", { class: "run-head" },
       h("div", {}, h(c && many ? "p" : "h1", c && many ? { class: "title" } : { class: "title", tabindex: "-1", "data-key": "title" }, run.name), c && many && h("h1", { tabindex: "-1", "data-key": "title", style: "margin-top:10px;font-size:22px;letter-spacing:-.012em" }, caseName(run, c.case)), h("p", {}, home(c) === 1 ? savedSentence(c) : sentence(run, c, bytes)),
         run.where && h("p", { class: "where small" }, "On PACE in ", h("code", {}, run.where + (c && many ? `/case_${c.case}` : "")), " ", copyButton(run.full_path + (c && many ? `/case_${c.case}` : ""), "the full path on PACE", "Copy path"))),
       h("button", { class: ready.length && home(c) !== 1 ? "home" : "", type: "button", "data-key": "save", onclick: () => saveDialog(run, c ? [c.case] : run.cases.map((x) => x.case)) }, "Save to my laptop"),
       h("div", { class: "run-tools", style: "flex-basis:100%" },
         again.length > 0 && run.script && !["file", "settings"].includes(loadedCase?.failure?.fix) && h("button", { class: "link", type: "button", "data-key": "again", onclick: () => startAgain(run, again) }, again.length > 1 ? `Start ${again.length} cases again` : "Start again"),
-        live && h("button", { class: "link danger", type: "button", "data-key": "stop", onclick: () => stop(c && many && ACTIVE.includes(c.state) ? c.case : null) }, c && many ? "Stop this case" : "Stop this run"),
-        many && h("a", { class: "small", style: "font-weight:600;font-size:15px", href: `/api/runs/${runId}/results.csv`, download: "" }, "Download the results table"),
+        stopChoice && h("button", { class: "link danger", type: "button", "data-key": "stop", onclick: () => stop(stopChoice.case) }, stopChoice.case === null ? "Stop this run" : "Stop this case"),
+        (many || run.kind === "rbv") && h("a", { class: "small", style: "font-weight:600;font-size:15px", href: `/api/runs/${runId}/results.csv`, download: "" }, "Download the results table"),
         run.spec?.kind && h("button", { class: "link", type: "button", "data-key": "copy", onclick: () => planned() && run.state === "finished" ? runAll() : copySettings() }, planned() && run.state === "finished" ? `Run all ${planned()} cases` : "Use these settings for a new run")));
   }
 
@@ -177,11 +190,11 @@ function openRun(root, runId, caseId, app, changed) {
 
   /** The test worked: go straight to the last step with the whole table, ready to submit. */
   function runAll() { useDraft({ ...run.spec, name: `${run.name.slice(0, 48)}, all cases` }, "", { step: 2, all: true }); location.hash = "#/new"; }
-  function changeSettings() { useDraft({ ...run.spec }, "", { step: run.spec.kind === "sweep" && loadedCase.failure.title.startsWith("A column") ? 1 : 2, all: !planned(), advanced: true }); location.hash = "#/new"; }
+  function changeSettings() { useDraft({ ...run.spec }, "", { step: ["sweep", "rbv"].includes(run.spec.kind) && loadedCase.failure.title.startsWith("A column") ? 1 : 2, all: !planned(), advanced: true }); location.hash = "#/new"; }
 
   async function stop(number) {
     const what = number === null ? run.name : `${run.name}, ${caseName(run, number)}`;
-    if (!await confirm(`Stop ${what}?`, "The work since its last save point is lost. You can start it again from that point later.", number === null ? "Stop the run" : "Stop the case", "Keep it going")) return;
+    if (!await confirm(`Stop ${what}?`, recoveryText(number === null ? run.cases.filter(x => ACTIVE.includes(x.state)) : run.cases.filter(x => x.case === number)) + " Any work since the last successful save may be lost.", number === null ? "Stop the run" : "Stop the case", "Keep it going")) return;
     try { await api(`/runs/${runId}/stop`, number === null ? {} : { case: number }); announce("Stopping"); await load(); changed(); } catch (problem) { slots.get("notice").key = null; slots.get("notice").el.hidden = false; slots.get("notice").el.replaceChildren(problemBox(problem)); }
   }
 
@@ -189,17 +202,18 @@ function openRun(root, runId, caseId, app, changed) {
     const done = await ask(cases.length > 1 ? `Start ${cases.length} cases again?` : "Start this case again?", (close) => {
       const short = loadedCase?.failure?.fix === "memory", was = { cores: r.spec?.cores || 24, memory: r.spec?.memory || 7500 };
       const hours = h("input", { type: "number", min: 1, max: 500, value: String(r.spec?.hours || 7) });
+      const nodes = h("input", { type: "number", min: 1, max: 10, value: String(r.spec?.nodes || 1), oninput: () => total() });
       // Half the cores with twice the memory each still fits the same computer.
-      const cores = h("input", { type: "number", min: 1, max: 64, value: String(short ? Math.max(1, Math.round(was.cores / 2)) : was.cores), oninput: () => total() }), memory = h("input", { type: "number", min: 256, step: 100, value: String(short ? was.memory * 2 : was.memory), oninput: () => total() });
-      const sum = h("p", { class: "quiet", role: "status" }), total = () => { const gb = cores.value * memory.value / 1000; sum.textContent = `That asks for ${Math.round(gb)} GB. ` + (gb > 187 ? "A standard PACE computer has up to 187 GB, so this could wait a very long time." : "It fits a standard PACE computer."); };
+      const cores = h("input", { type: "number", min: 1, max: 64, value: String(short ? Math.max(1, Math.round(was.cores / 2)) : was.cores), oninput: () => total() }), memory = h("input", { type: "number", min: 256, max: 262144, step: 1, value: String(short ? was.memory * 2 : was.memory), oninput: () => total() });
+      const sum = h("p", { class: "quiet", role: "status" }), total = () => { const gb = cores.value * memory.value / 1000; sum.textContent = `${Number(nodes.value) * Number(cores.value)} total cores, ${Math.round(gb)} GB per node (${Math.round(gb * Number(nodes.value))} GB total). ` + (gb > 187 ? "A standard PACE computer has up to 187 GB, so this could wait a very long time." : "It fits a standard PACE computer."); };
       total();
       const paid = r.spec?.queue === "inferno" && h("input", { type: "checkbox" }), trouble = h("div", {});
       const form = h("form", { class: "stack", onsubmit: async (e) => {
         e.preventDefault();
-        const ok = await working(form.querySelector(".primary"), null, () => api(`/runs/${runId}/restart`, { cases, hours: Number(hours.value), memory: Number(memory.value), cores: Number(cores.value), paid_ok: paid?.checked }).catch((p) => { if (!markField(form, p)) trouble.replaceChildren(problemBox(p)); }));
+        const ok = await working(form.querySelector(".primary"), null, () => api(`/runs/${runId}/restart`, { cases, hours: Number(hours.value), memory: Number(memory.value), ...(r.kind !== "continuation" ? {nodes: Number(nodes.value), cores: Number(cores.value)} : {}), paid_ok: paid?.checked }).catch((p) => { if (!markField(form, p)) trouble.replaceChildren(problemBox(p)); }));
         if (ok) close(true);
-      } }, h("p", {}, "It carries on from its last save point. If it hadn't saved yet, it starts from the beginning."),
-      h("div", { class: "grid" }, field("Time limit (hours)", hours, null, "hours"), r.kind !== "continuation" && field("Cores", cores, null, "cores"), field("Memory per core (MB)", memory, null, "memory")), sum,
+      } }, h("p", {}, recoveryText(r.cases.filter(c => cases.includes(c.case)))),
+      h("div", { class: "grid" }, field("Time limit (hours)", hours, null, "hours"), r.kind !== "continuation" && field("Computers (nodes)", nodes, null, "nodes"), r.kind !== "continuation" && field("Cores per node", cores, null, "cores"), field("Memory per core (MB)", memory, null, "memory")), sum,
       paid && h("label", { class: "choice" }, paid, h("span", {}, h("b", {}, "Charge the team's account"), h("small", {}, "This run uses the paid queue."))), trouble,
       h("div", { class: "row" }, h("button", { class: "primary" }, "Start again"), h("button", { type: "button", onclick: () => close() }, "Cancel")));
       return form;
@@ -209,10 +223,16 @@ function openRun(root, runId, caseId, app, changed) {
 
   function notice(c) {
     if (!c) return null;
+    if (c.state === "incomplete") return h("div", { class: "notice bad" }, h("h2", {}, "Saved simulation missing"),
+      h("p", {}, canRestart(run,c) && run.script
+        ? "A completion marker exists, but the saved result is missing or empty. A checkpoint is available. Start again to recover the result; Pace will verify that the case is idle."
+        : "A completion marker exists, but the saved result is missing or empty. Restore it from a saved copy, or use these settings for a new run. Logs and reports may still be available."));
+    if (c.state === "unknown") return h("div", { class: "notice", role: "status" }, h("h2", {}, c.label), h("p", {}, "Pace cannot verify the job's current state. Check the Slurm queue before stopping or starting it again."));
     const f = loadedCase.failure;
     if (f) return h("div", { class: "notice bad" }, h("h2", {}, f.title), h("p", {}, f.why), h("p", {}, h("b", {}, "What to do: "), f.next), f.line && h("pre", {}, f.line),
       h("div", { class: "row" }, f.fix === "file" && run.spec?.kind ? h("button", { class: "primary", type: "button", onclick: copySettings }, "Start a new run with a fixed file") : f.fix === "settings" && run.spec?.kind ? h("button", { class: "primary", type: "button", onclick: changeSettings }, "Change settings and run again") : run.script && h("button", { class: "primary", type: "button", onclick: () => startAgain(run, [c.case]) }, "Start again"), h("button", { type: "button", onclick: fullLog }, "Read the full log")));
-    if (c.restarts && c.state !== "finished" && c.state !== "stopped") return h("p", { class: "quiet" }, `This case has been restarted ${count(c.restarts, "time")}. Each time it carries on from its last save point, so you don't need to do anything.`);
+    if (c.watcher_missing && ACTIVE.includes(c.state)) return h("div", { class: "notice", role: "status" }, h("h2", {}, "Automatic recovery not scheduled"), h("p", {}, "The solver was submitted, but PACE did not accept its recovery job. If the run is interrupted, check its status before starting it again."));
+    if (c.restarts && c.state !== "finished" && c.state !== "stopped") return h("p", { class: "quiet" }, `This case has been restarted ${count(c.restarts, "time")}. ${c.checkpoint ? "A saved simulation is available for recovery." : "No usable save point is visible; the run may have to start from the beginning."}`);
     if (loadedCase.ignored.length) return h("div", { class: "notice bad" }, h("h2", {}, `Not used: ${loadedCase.ignored.join(", ")}`), h("p", {}, "These columns in your case table don't match a global parameter in the .sim, so the case used the values saved in the file instead."));
     return null;
   }
@@ -220,54 +240,30 @@ function openRun(root, runId, caseId, app, changed) {
   /** Plots and latest lines. Built once, then updated in place so focus, choices and scrolling survive. */
   function work() {
     const data = loadedCase.plots, lines = loadedCase.lines;
-    if (!data && !lines.length) {
-      parts = null;
+    if (!data && !lines.length && !loadedCase.native_plots?.length) {
+      parts?.plot.dispose(); parts = null;
       slot("work", ["none", loadedCase.case.state], () => loadedCase.case.state === "queued" ? null : h("p", { class: "quiet" }, "Plots and log lines appear here once STAR-CCM+ starts."));
       return;
     }
-    slot("work", "open", () => { parts = { plot: plotPart(), tail: tailPart() }; return h("div", { class: "two" }, parts.plot.el, parts.tail.el); });
-    parts.plot.update(data);
+    slot("work", "open", () => { parts = { plot: plotViewer({runId, caseNumber:loadedCase.case.case, createLive:()=>livePlotPart({runName:run.name, caseNumber:loadedCase.case.case, view, getGoal:()=>loadedCase.case.iterations})}), tail: tailPart() }; return h("div", { class: "solver-work" }, parts.plot.el, parts.tail.el); });
+    parts.plot.update(data, loadedCase.native_plots || [], ACTIVE.includes(loadedCase.case.state));
     parts.tail.update(lines, loadedCase.warning);
   }
 
-  function plotPart() {
-    const el = h("div", {});
-    let figure = null, shape = "", data = null;
-    const tabsOf = () => [["residuals", "Residuals"], ["forces", "Forces"]].filter(([k]) => data && Object.keys(data[k]).length);
-    function build() {
-      const tabs = tabsOf();
-      if (!tabs.length) { figure = null; el.replaceChildren(h("h2", { class: "block-head" }, "Residuals"), h("p", { class: "quiet" }, "The plot starts with the first iteration.")); return; }
-      if (!tabs.some(([k]) => k === view.tab)) view.tab = tabs[0][0];
-      const tab = view.tab, title = tabs.find(([k]) => k === tab)[1];
-      figure = plot(title, data.iterations, data[tab], { log: tab === "residuals", view: view[tab], goal: loadedCase.case.iterations });
-      const open = (k) => { view.tab = k; build(); el.querySelector("[aria-selected=true]").focus(); };
-      const span = h("select", { "aria-label": "Iterations to show", style: "width:auto;min-height:36px;padding:4px 8px;font-size:15px", onchange: (e) => { view[tab].last = Number(e.target.value); figure.update(data.iterations, data[tab], loadedCase.case.iterations); } },
-        [[0, "All iterations"], [500, "Last 500"], [100, "Last 100"]].map(([v, t]) => h("option", { value: String(v), selected: view[tab].last === v }, t)));
-      el.replaceChildren(h("div", { class: "block-head" },
-        h("div", { class: "tabs", role: "tablist", "aria-label": "Plots", onkeydown: (e) => { if (/^Arrow(Left|Right)$/.test(e.key) && tabs.length > 1) open(tabs.find(([k]) => k !== view.tab)[0]); } },
-          tabs.map(([k, t]) => h("button", { type: "button", role: "tab", id: "tab-" + k, "aria-controls": "plot-panel", "aria-selected": String(k === tab), tabindex: k === tab ? "0" : "-1", onclick: () => open(k) }, t))), span),
-        h("div", { id: "plot-panel", role: "tabpanel", "aria-labelledby": "tab-" + tab }, figure),
-        h("button", { class: "link", type: "button", onclick: () => savePicture(figure, `${run.name} ${title}`) }, "Save this plot as a picture"));
-    }
-    return { el, update(next) {
-      data = next;
-      const now = tabsOf().map(([k]) => k).join();
-      if (!figure || now !== shape || !figure.update(data.iterations, data[view.tab], loadedCase.case.iterations)) { shape = now; build(); }
-    } };
-  }
-
   function tailPart() {
-    const table = h("table", {}), box = h("div", { class: "tail", tabindex: "0", role: "region", "aria-label": "Latest log lines" }, table), note = h("p", { class: "quiet small" });
-    const el = h("div", {}, h("div", { class: "block-head" }, h("h2", {}, "Latest lines"), h("button", { class: "link", type: "button", onclick: fullLog }, "Full log")), box, note);
-    let last = "";
-    return { el, update(lines, warning) {
-      note.textContent = warning || "";
-      if (lines.join() === last) return;
-      last = lines.join();
-      const follow = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;      // only if they haven't scrolled up to read
-      table.replaceChildren(...tailRows(lines, Object.keys(loadedCase.plots?.residuals || {})));
-      if (follow) requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; });
-    } };
+    const box=h("pre",{class:"lines",tabindex:"0","aria-label":"Latest log lines"}),note=h("p",{class:"quiet small"});
+    const el=h("details",{class:"solver-log"},h("summary",{},"Solver log"),h("div",{class:"block-head"},h("span",{class:"quiet small"},"Latest 25 lines"),h("button",{class:"link",type:"button",onclick:fullLog},"Full log")),box,note);
+    let latest=[], warning="", last=null;
+    function render(){
+      if(!el.open)return;
+      const text=latest.join("\n"),follow=box.scrollTop+box.clientHeight>=box.scrollHeight-24;
+      note.textContent=warning;
+      if(text===last)return;
+      last=text;box.textContent=text||"Nothing has been written yet.";
+      if(follow)requestAnimationFrame(()=>{box.scrollTop=box.scrollHeight;});
+    }
+    el.addEventListener("toggle",render);
+    return {el,update(lines,w){latest=lines;warning=w||"";render();}};
   }
 
   async function fullLog() {
@@ -290,27 +286,20 @@ function openRun(root, runId, caseId, app, changed) {
     }, { wide: true });
   }
 
-  const onSaves = (event) => { saving = event.detail; if (run) render(); };
+  const onSaves = (event) => {
+    const previous = new Set(saving.filter(t=>t.state==="finished").map(t=>t.id));
+    saving = event.detail;
+    if (run) {
+      render();
+      if (saving.some(t=>t.run===runId && t.state==="finished" && !previous.has(t.id))) load();
+    }
+  };
   document.addEventListener("pace-saves", onSaves);
   root.replaceChildren(h("p", { class: "quiet" }, "Loading this run."));
-  load();
-  const stopRepeat = repeat(8, async () => { if (!run || run.cases.some((c) => ACTIVE.includes(c.state))) await load(); });
-  return () => { left = true; stopRepeat(); document.removeEventListener("pace-saves", onSaves); };
+  const stopRepeat = repeat(8, async () => { if (!run || run.cases.some((c) => ACTIVE.includes(c.state))) await load(); }, true);
+  return () => { left = true; parts?.plot.dispose(); for (const child of slots.get("path")?.el.children || []) child.dispose?.(); stopRepeat(); document.removeEventListener("pace-saves", onSaves); };
 }
 
-const SHORT = { Continuity: "Contin.", "X-momentum": "X-mom.", "Y-momentum": "Y-mom.", "Z-momentum": "Z-mom." };
-/** Solver rows as aligned columns, and anything else STAR-CCM+ said as it was. Progress counts are shown above, so they're left out. */
-function tailRows(lines, names) {
-  const wide = 3, body = [];
-  for (const line of lines) {
-    const text = line.trim(), t = text.split(/\s+/);
-    if (!text || t[0] === "Iteration" || /^\[(pace|progress)\] iteration/.test(text)) continue;
-    const solver = names.length && /^\d+$/.test(t[0]) && t.length > names.length && t.slice(1).every((v) => Number.isFinite(Number(v)));
-    body.push(solver ? h("tr", {}, h("td", {}, t[0]), t.slice(1, wide + 1).map((v) => h("td", { class: "num" }, Number(v).toExponential(2)))) : h("tr", {}, h("td", { class: "said", colspan: String(wide + 1) }, text)));
-  }
-  const solving = body.some((r) => r.children.length > 1);
-  return [solving && h("thead", {}, h("tr", {}, h("th", {}, "Iteration"), names.slice(0, wide).map((n) => h("th", { class: "num" }, SHORT[n] || n)))), h("tbody", {}, body)].filter(Boolean);
-}
 
 function numbers(reports) {
   const rows = Object.entries(reports);
@@ -335,7 +324,7 @@ function sentence(run, c, bytes) {
     queued: "Waiting for a free PACE computer. You can close this app; the run starts by itself.", starting: "Starting on PACE.", meshing: "Building the mesh. Time left appears once it starts solving.",
     solving: left !== null && left !== undefined ? remaining(left) : run.kind === "continuation" ? "Stepping through the angles" : "Solving. Working out the time left.",
     saving: "Saving the result on PACE.", finished: bytes ? `Finished. The solved file is on PACE, ready to save to your laptop${saved}.` : "Finished.",
-    restarting: "It continues by itself from its last save point. You don't need to do anything.", stopped: run.kind === "existing" ? "Not running. Made with the original app." : "Stopped. You can start it again from its last save point.", failed: c.label,
+    restarting: c.checkpoint ? "Waiting to resume from an available save point." : "Waiting to run again. No usable save point is visible.", stopped: run.kind === "existing" ? "Not running. Made with the original app." : c.checkpoint ? "Stopped. A saved simulation is available for recovery." : "Stopped. No usable save point was found; starting again begins from the original simulation.", failed: c.label, unknown: c.label, incomplete: "The completion marker exists, but the saved simulation is missing or empty.",
   }[c.state];
 }
 
@@ -347,7 +336,7 @@ function casePath(run, c, home) {
   if (c.state === "finished") return pathLine(stages, home >= 1 ? stages.length : stages.length - 1.01, "home", undefined, home || 0);
   const place = { saving: stages.length - 1.6, queued: .45, starting: .8 }[c.state];
   const at = place ?? (c.iteration && solve >= 0 ? solve + Math.min(.98, c.progress) : c.stage === "solving" || c.state === "solving" ? solve + .02 : (c.stage === "meshing" || c.state === "meshing") && mesh >= 0 ? mesh + .5 : .6);
-  return pathLine(stages, at, { failed: "fail", stopped: "halt", restarting: "halt" }[c.state] || "live");
+  return pathLine(stages, at, { failed: "fail", stopped: "halt", restarting: "halt", unknown: "halt", incomplete: "fail" }[c.state] || "live");
 }
 
 function caseTable(run) {

@@ -568,16 +568,44 @@ TRY=1
 FINISHED=0
 CRASHED=0
 
+# PACE_SHARED_MACHINEFILE_V1
+# Keep the hostname list on shared scratch, not a compute node's local /tmp.
+pace_make_machinefile() {
+  local expected="${SLURM_NTASKS:-}" 
+  if ! [[ "$expected" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: invalid SLURM_NTASKS; cannot build machinefile" >&2
+    return 1
+  fi
+  MACHINEFILE=$(mktemp "$(pwd -P)/.pace_machinefile.${SLURM_JOB_ID}.${SLURM_RESTART_COUNT:-0}.XXXXXX") || {
+    echo "ERROR: cannot create shared machinefile in the case directory" >&2; return 1;
+  }
+  if ! (set -o pipefail; timeout 120 srun --ntasks="$expected" -l /bin/hostname |
+       LC_ALL=C sort -n | awk -v expected="$expected" '
+         NF != 2 || $1 != (NR-1) ":" || $2 !~ /^[A-Za-z0-9_.-]+$/ { bad=1 }
+         { print $2 }
+         END { if (bad || NR != expected) exit 1 }
+       ' > "$MACHINEFILE"); then
+    echo "ERROR: machinefile generation failed; expected $expected Slurm ranks" >&2
+    rm -f -- "$MACHINEFILE"
+    return 1
+  fi
+  NP=$(wc -l < "$MACHINEFILE")
+  echo "Shared machinefile: $MACHINEFILE ($NP ranks)"
+}
+pace_cleanup_machinefile() { [ -z "${MACHINEFILE:-}" ] || rm -f -- "$MACHINEFILE"; }
+trap pace_cleanup_machinefile EXIT
+
 while [ "${TRY}" -le "${MAX_TRIES}" ]; do
   echo "=== STAR-CCM+ attempt ${TRY} of ${MAX_TRIES} (restart ${RC}) at $(date) ==="
 
-  MACHINEFILE="${ROOT}/machinefile_${SLURM_JOB_ID}.txt"
-  timeout 120 srun -l /bin/hostname | sort -n | awk '{print $2}' > ${MACHINEFILE}
-  NP=$(wc -l < ${MACHINEFILE})
+  if ! pace_make_machinefile; then
+    CRASHED=1
+    break
+  fi
   if [ "${NP}" -ne "${EXPECT_NP}" ]; then
     echo "Only ${NP} of ${EXPECT_NP} cores answered - a node may be down."
     CRASHED=1
-    rm -f ${MACHINEFILE}
+    pace_cleanup_machinefile
     break
   fi
 
@@ -585,10 +613,10 @@ while [ "${TRY}" -le "${MAX_TRIES}" ]; do
   rm -f "${CASEDIR}/@@PREFIX@@_beta_tmp.sim"
 
   LOG=starccm_${SLURM_JOB_ID}_r${RC}_try${TRY}.log
-  starccm+ -licpath 27100@ugslic2.ecs.gatech.edu -machinefile ${MACHINEFILE} -np ${NP} -batch ${MACROFILE} ${CASEDIR}/${SIMFILE} > "${LOG}" 2>&1 &
+  starccm+ -licpath 27100@ugslic2.ecs.gatech.edu -machinefile "${MACHINEFILE}" -np "${NP}" -batch "${MACROFILE}" "${CASEDIR}/${SIMFILE}" > "${LOG}" 2>&1 &
   SOLVER_PID=$!
   wait "${SOLVER_PID}"
-  rm -f ${MACHINEFILE}
+  pace_cleanup_machinefile
 
   if grep -q "BetaContinuation: finished\|BetaContinuation: nothing to do" ${LOG}; then
     FINISHED=1
@@ -639,9 +667,11 @@ def rbv_default_stages():
                     [q == "true" for q in arr("STAGE_QCR")]))
 
 
-def build_rbv_run(stages):
+def build_rbv_run(stages, parameter="alpha", switch_model=True):
     """run.java with the stage schedule replaced by the one chosen in the app."""
     src = rbv_file("run.java")
+    src = src.replace('ALPHA_PARAM = "alpha";', 'ALPHA_PARAM = "' + java_str(parameter) + '";', 1)
+    src = src.replace("SWITCH_MODEL = true;", "SWITCH_MODEL = " + ("true" if switch_model else "false") + ";", 1)
     vals = {"STAGE_ALPHA": ", ".join(repr(float(a)) for a, _, _ in stages),
             "STAGE_ITERS": ", ".join(str(int(i)) for _, i, _ in stages),
             "STAGE_QCR": ", ".join("true" if q else "false" for _, _, q in stages)}
@@ -679,10 +709,6 @@ def build_rbv_sbatch(job, account, nodes, ntasks, mem, walltime, qos, array, ema
     # Native requeue is preferred; a separate dependent recovery job handles
     # terminal PREEMPTED/TIMEOUT states even if the solver shell was killed.
     out = re.sub(r"^#SBATCH --mail-type=.*$", "#SBATCH --mail-type=BEGIN,END,FAIL,ARRAY_TASKS", out, flags=re.M)
-    out = re.sub(r"^trap .* TERM$", "trap 'exit 143' TERM", out, flags=re.M)
-    # Do not discard checkpoint candidates on a recovery attempt.
-    out = out.replace('rm -f "$f" && echo "removed $(basename "$f") (iteration $it): older autosave, not needed"', 'echo "Keeping older autosave: $f"')
-    out = out.replace('echo "WARNING: the newest autosave $(basename "$CKPT") is empty; starting from the template instead"', 'echo "ERROR: autosave is empty; refusing fresh start"; exit 1')
     return out
 
 
@@ -953,7 +979,10 @@ def parse_reports(text):
         parts = [p.strip() for p in line.rsplit(",", 2)]
         if len(parts) == 3:
             try:
-                out[parts[0]] = float(parts[1])
+                value = float(parts[1])
+                # JSON cannot represent NaN or infinity. The results screen already
+                # displays None as "Not available" without hiding the other reports.
+                out[parts[0]] = value if math.isfinite(value) else None
             except ValueError:
                 out[parts[0]] = None
     return out
@@ -1081,7 +1110,7 @@ def update_residual_cache(sftp, path, attr, previous):
 
 
 def update_case_history(sftp, cpath, logs, previous):
-    """Merge complete solver logs, preferring newer attempts at overlapping iterations."""
+    """Merge attempts in job/restart order, dropping the discarded tail on rollback."""
     def order(a):
         m = re.fullmatch(r"starccm_(\d+)(?:_r(\d+)(?:_try(\d+))?)?\.log", a.filename)
         return (int(m[1]), int(m[2] or 0), int(m[3] or 0), a.filename) if m else (int(a.st_mtime), 0, 0, a.filename)
@@ -1090,13 +1119,23 @@ def update_case_history(sftp, cpath, logs, previous):
     files = {a.filename: update_residual_cache(sftp, f"{cpath}/{a.filename}", a, old.get(a.filename)) for a in logs}
     if previous and list(files) == list(old) and all(files[k] is old[k] for k in files):
         return previous
-    frames = [v["df"] for v in files.values() if not v["df"].empty]
+    # A restarted solver can rewind to its last saved iteration. Everything
+    # from the first row of the new attempt onward belongs ONLY to that attempt,
+    # including rows with missing monitor columns. Never splice old values into
+    # the new trajectory or retain the abandoned future beyond its last row.
+    frames = []
+    for item in files.values():
+        current = item["df"]
+        if current.empty:
+            continue
+        start = current.index[0]
+        frames = [f.loc[f.index < start] for f in frames if f.index[0] < start]
+        frames.append(current)
     df = pd.concat(frames) if frames else pd.DataFrame()
-    if not df.empty:
-        df = df.groupby(level=0, sort=True).last()
     df.index.name = "Iteration"
     latest = files[logs[-1].filename]
     return dict(files=files, df=df, unresolved_headers=sorted({h for v in files.values() for h in v.get("unresolved_headers", [])}), name=logs[-1].filename, tail=latest["tail"],
+                waiting_for_rows=latest["df"].empty and not df.empty,
                 size=sum(v["size"] for v in files.values()), mtime=max(v["mtime"] for v in files.values()))
 
 

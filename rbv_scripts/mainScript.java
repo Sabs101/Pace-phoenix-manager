@@ -19,6 +19,8 @@ package macro;
 
 import java.util.*;
 import java.io.*;
+import java.nio.file.*;
+import java.nio.charset.StandardCharsets;
 
 import star.common.*;
 import star.base.neo.*;
@@ -52,7 +54,12 @@ public class mainScript extends StarMacro {
     if (resuming) {
       sim.println("\nRESUME: continuing from an autosave; parameter update, preflight and meshing are skipped.");
     } else {
+      stage(dir, "parameters");
+      File paramOK = new File(dir, "parameter_update_ok.flag");
+      paramOK.delete();
       play("UpdateParamsaoasweep.java");
+      if (!paramOK.isFile()) throw new Error("Parameter update did not complete; stopping before meshing.");
+      paramOK.delete();
 
       // Dry run of run.java: with the flag file present it only checks that the
       // alpha parameter and the QCR switch work, then returns. The flag is always
@@ -76,13 +83,18 @@ public class mainScript extends StarMacro {
       }
       okFlag.delete();
 
+      stage(dir, "meshing");
       play("mesh.java");
     }
 
+    stage(dir, "solving");
     play("run.java");
     boolean runFinished = doneFlag.exists();
     doneFlag.delete();
 
+    if (!runFinished)
+      throw new Error("mainScript: staged run did not finish; retain the last checkpoint, not a mislabeled solved file");
+    stage(dir, "saving");
     // Save first: the solved sim is the one expensive thing that must not be lost.
     // Named after the case folder (case_0 -> case0_solved.sim): a resumed
     // sim carries its autosave's name, so the open sim's own name can't be used.
@@ -91,22 +103,30 @@ public class mainScript extends StarMacro {
       String base = folder.matches("case_\\d+") ? folder.replace("_", "") : sim.getPresentationName();
       String out = new File(dir, base + "_solved.sim").getPath();
       sim.println("\nSaving solved sim to " + out);
-      sim.saveState(out);
-    }
-
-    if (!runFinished) {
-      sim.println("\nERROR: the staged run did not finish (see the errors above). The sim above was saved as it stands.");
-      throw new Error("mainScript: staged run did not finish");
+      File temp = new File(dir, "saving_" + new File(out).getName());
+      sim.saveState(temp.getPath());
+      try {
+        if (temp.length() <= 0) throw new IOException("Saved simulation is empty");
+        Files.move(temp.toPath(), new File(out).toPath(), StandardCopyOption.REPLACE_EXISTING);
+      } catch (IOException ex) {
+        throw new Error("Could not finalize solved simulation", ex);
+      }
     }
 
     playSafely("ExportReportsParams.java");
     playSafely("hardcopyPlots.java");
 
     try {
+      stage(dir, "finished");
       caseDone.createNewFile();
     } catch (IOException ex) {
-      sim.println("WARNING: could not write " + CASE_DONE_FLAG + ": " + ex);
+      throw new Error("Could not write " + CASE_DONE_FLAG, ex);
     }
+  }
+
+  private void stage(File dir, String name) {
+    try { Files.write(new File(dir, "pace_stage.txt").toPath(), (name + "\n").getBytes(StandardCharsets.UTF_8)); }
+    catch (IOException ex) { throw new Error("Could not record simulation stage", ex); }
   }
 
   private void play(String macroName) {

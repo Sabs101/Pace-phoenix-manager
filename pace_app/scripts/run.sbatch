@@ -19,8 +19,14 @@
 ROOT=${SLURM_SUBMIT_DIR}
 ID=${SLURM_ARRAY_TASK_ID}
 cd "${ROOT}/case_${ID}" || { echo "ERROR: case folder missing: ${ROOT}/case_${ID}"; exit 1; }
+exec 8>.pace_solver.lock
+flock -n 8 || { echo "Another solver is already running in this case"; exit 1; }
 
 if [ -f case_finished.flag ]; then
+  if [ ! -s "case${ID}_solved.sim" ] && [ ! -s "case${ID}_meshed.sim" ]; then
+    echo "ERROR: completion marker exists but saved simulation is missing or empty"
+    exit 1
+  fi
   echo "This case already finished; nothing to do."
   exit 0
 fi
@@ -51,9 +57,33 @@ if [ ! -s "${SIM}" ]; then
   exit 1
 fi
 
-MACHINEFILE="${TMPDIR:-/tmp}/machinefile.${SLURM_JOB_ID}"
-srun -l /bin/hostname | sort -n | awk '{print $2}' > "${MACHINEFILE}"
-NP=$(wc -l < "${MACHINEFILE}")
+# PACE_SHARED_MACHINEFILE_V1
+# Keep the hostname list on shared scratch, not a compute node's local /tmp.
+pace_make_machinefile() {
+  local expected="${SLURM_NTASKS:-}" 
+  if ! [[ "$expected" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: invalid SLURM_NTASKS; cannot build machinefile" >&2
+    return 1
+  fi
+  MACHINEFILE=$(mktemp "$(pwd -P)/.pace_machinefile.${SLURM_JOB_ID}.${SLURM_RESTART_COUNT:-0}.XXXXXX") || {
+    echo "ERROR: cannot create shared machinefile in the case directory" >&2; return 1;
+  }
+  if ! (set -o pipefail; timeout 120 srun --ntasks="$expected" -l /bin/hostname |
+       LC_ALL=C sort -n | awk -v expected="$expected" '
+         NF != 2 || $1 != (NR-1) ":" || $2 !~ /^[A-Za-z0-9_.-]+$/ { bad=1 }
+         { print $2 }
+         END { if (bad || NR != expected) exit 1 }
+       ' > "$MACHINEFILE"); then
+    echo "ERROR: machinefile generation failed; expected $expected Slurm ranks" >&2
+    rm -f -- "$MACHINEFILE"
+    return 1
+  fi
+  NP=$(wc -l < "$MACHINEFILE")
+  echo "Shared machinefile: $MACHINEFILE ($NP ranks)"
+}
+pace_cleanup_machinefile() { [ -z "${MACHINEFILE:-}" ] || rm -f -- "$MACHINEFILE"; }
+trap pace_cleanup_machinefile EXIT
+pace_make_machinefile || exit 1
 
 LOG="starccm_${SLURM_JOB_ID}_r${SLURM_RESTART_COUNT:-0}.log"
 STAR_PID=""
@@ -65,7 +95,7 @@ starccm+ -licpath 27100@ugslic2.ecs.gatech.edu -machinefile "${MACHINEFILE}" -np
 STAR_PID=$!
 wait ${STAR_PID}
 STAR_EXIT=$?
-rm -f "${MACHINEFILE}"
+pace_cleanup_machinefile
 
 # STAR-CCM+ can exit 0 after a macro error, so trust the flag the macro writes last.
 if [ -f case_finished.flag ]; then

@@ -37,7 +37,7 @@ def window(kind, title, text):
 def need_libraries():
     """Offer to install what's missing, so nobody has to open a terminal."""
     try:
-        import pandas, paramiko, starlette, uvicorn  # noqa: F401
+        import numpy, pandas, paramiko, starlette, uvicorn  # noqa: F401
         return
     except ImportError as exc:
         missing = exc.name
@@ -103,7 +103,7 @@ def main():
     def close_when_forgotten():
         while not server.should_exit:
             time.sleep(60)
-            saving = any(t.state == "copying" for s in app.sessions.values() for t in s.transfers.values())
+            saving = any(t.active for s in list(app.sessions.values()) for t in list(s.transfers.values()))
             if not saving and time.monotonic() - app.last_seen > IDLE_HOURS * 3600:
                 app.quit()
 

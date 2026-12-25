@@ -1,6 +1,6 @@
 {
-  "name": "Angle of attack sweep",
-  "description": "The same model at several angles, 4 at a time. Change the table to suit. Parameter names must match your .sim.",
+  "name": "Parameter Sweep",
+  "description": "Run independent cases with any numeric global parameters in your .sim. Change the example table or build single- and multi-parameter sweeps.",
   "spec": {
     "kind": "sweep",
     "iterations": 1000,

@@ -107,7 +107,7 @@ def others(queued, known, scratch):
 PROGRESS = re.compile(r"\[(?:pace|progress)\] iteration (\d+) (?:of|/) (\d+)(?:.*about ([\d.]+) h left)?")
 
 
-def case_state(folder, number):
+def case_state(folder, number, kind="existing", strict=False):
     d = os.path.join(folder, "case_%d" % number)
     info = {"case": number}
     stage = text(os.path.join(d, "pace_stage.txt")).split("\n")
@@ -116,11 +116,25 @@ def case_state(folder, number):
     for line in stage[1:]:
         if line.startswith("from="):
             info["from"] = int(line[5:])
-    flags = ["case_finished.flag", "sweep_finished.flag"] + ([] if info["stage"] else ["reports.out"])
-    info["finished"] = any(os.path.exists(os.path.join(d, f)) for f in flags)
+    flags = ["case_finished.flag", "sweep_finished.flag"] + ([] if strict or info["stage"] else ["reports.out"])
+    marked = any(os.path.exists(os.path.join(d, f)) for f in flags)
+    info["submission_pending"] = os.path.isfile(os.path.join(d, ".pace_submit_pending"))
+    info["last_job"] = text(os.path.join(d, ".pace_last_job")).strip()
+    info["watcher_missing"] = os.path.isfile(os.path.join(d, ".pace_watcher_missing"))
     count = text(os.path.join(d, "resubmit_count")).strip()
     info["restarts"] = int(count) if count.isdigit() else 0
-    info["checkpoint"] = bool(glob.glob(os.path.join(d, "*_checkpoint.sim")) or glob.glob(os.path.join(d, "*@*.sim")))
+    def nonempty(path):
+        try:
+            return os.path.isfile(path) and os.path.getsize(path) > 0
+        except OSError:
+            return False
+    if kind == "rbv":
+        candidates = [p for p in glob.glob(os.path.join(d, "*@*.sim")) if re.search(r"@\d+\.sim$", p)]
+    elif kind == "continuation":
+        candidates = glob.glob(os.path.join(d, "*_beta.sim"))
+    else:
+        candidates = glob.glob(os.path.join(d, "*_checkpoint.sim"))
+    info["checkpoint"] = any(nonempty(p) for p in candidates if not os.path.basename(p).startswith("saving_"))
     logs = [(stamp(p) or 0, p) for p in glob.glob(os.path.join(d, "starccm_*.log"))]
     if logs:
         info["log_at"], newest = max(logs)
@@ -132,9 +146,20 @@ def case_state(folder, number):
     files = []
     for pattern in ("*_solved.sim", "*_meshed.sim", "*_beta.sim"):
         for p in glob.glob(os.path.join(d, pattern)):
-            if not os.path.basename(p).startswith("saving_"):
-                files.append({"name": os.path.basename(p), "size": os.path.getsize(p)})
+            try:
+                if not os.path.basename(p).startswith("saving_") and nonempty(p):
+                    files.append({"name": os.path.basename(p), "size": os.path.getsize(p)})
+            except OSError:
+                pass
     info["results"] = files
+    if strict:
+        expected = ("case_beta.sim" if kind == "continuation" else
+                    "case%d_%s.sim" % (number, "meshed" if kind == "mesh" else "solved"))
+        saved = any(f["name"] == expected for f in files)
+    else:
+        saved = bool(files)
+    info["finished"] = marked and saved
+    info["result_missing"] = marked and not saved
     return info
 
 
@@ -156,11 +181,19 @@ def main(root, only=""):
         stop = stamp(os.path.join(folder, ".pace_stop_all"))
         cases = []
         for number in run.get("cases", []):
-            case = case_state(folder, number)
+            case = case_state(folder, number, run.get("kind", "existing"), bool(run.get("spec")))
             case["job"] = jobs.get((folder, number))
+            receipt = case.get("last_job", "")
+            if re.fullmatch(r"\d+_\d+", receipt) and (not case["job"] or order(case["job"]["id"]) < order(receipt)):
+                # Accounting can lag behind a submission or a recovery. Do not
+                # present an older, failed job as the current attempt.
+                case["job"] = None
+                case["submission_pending"] = True
             case["watched"] = (folder, number) in watchers
             started = stamp(os.path.join(folder, "case_%d" % number, ".pace_recovery_start"))
-            case["stopped"] = bool(stop and (not started or stop > started))
+            case_stop = stamp(os.path.join(folder, ".pace_stop_case_%d" % number))
+            latest_stop = max(stop or 0, case_stop or 0)
+            case["stopped"] = bool(latest_stop and (not started or latest_stop > started))
             cases.append(case)
         run["cases"] = cases
         runs.append(run)
@@ -168,4 +201,5 @@ def main(root, only=""):
                       "others": [] if only else others(queued, known, scratch)}))
 
 
-main(*sys.argv[1:])
+if __name__ == "__main__":
+    main(*sys.argv[1:])

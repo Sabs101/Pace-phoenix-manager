@@ -1,12 +1,12 @@
 // Simcenter STAR-CCM+ macro: run.java
-// Staged angle-of-attack run (steady, SST K-Omega):
+// Staged scalar-parameter run (steady; optional SST K-Omega constitutive switching):
 //
 //   stage 1: alpha = 10 deg, 1000 iterations, Constitutive Option = Linear
 //   stage 2: alpha = 15 deg,  500 iterations, Constitutive Option = Linear
-//   stage 3: alpha = 20 deg, 1000 iterations, Constitutive Option = QCR
+//   stage 3: alpha = 20 deg, 1500 iterations, Constitutive Option = QCR
 //
 // Each case is a fresh copy of the template (iteration 0), so the stages run
-// back to back in one continuous solution (2500 iterations total). The
+// back to back in one continuous solution (3000 iterations total). The
 // solution is NOT reset between stages: each stage starts from the previous
 // stage's field, which is the point of the AOA ramp.
 //
@@ -44,11 +44,16 @@ import java.util.List;
 import java.util.Vector;
 
 import star.common.*;
+import star.base.report.*;
+import java.nio.file.*;
+import java.nio.charset.StandardCharsets;
+import java.io.BufferedWriter;
 
 public class run extends StarMacro {
 
   // ---------------- Stage schedule (edit here) ----------------
   private static final String    ALPHA_PARAM = "alpha";
+  private static final boolean SWITCH_MODEL = true;
   private static final double[]  STAGE_ALPHA = {10.0, 15.0, 20.0};   // degrees (parameter's own units)
   private static final int[]     STAGE_ITERS = {1000, 500, 1500};    // iterations in each stage
   private static final boolean[] STAGE_QCR   = {false, false, true}; // true = QCR, false = Linear
@@ -76,17 +81,18 @@ public class run extends StarMacro {
 
     // Look everything up front so a problem shows up now, not 1500 iterations in
     ScalarGlobalParameter alpha = findParameter(sim, ALPHA_PARAM);
-    Object sst = findSstModel(sim);
+    Object sst = SWITCH_MODEL ? findSstModel(sim) : null;
     StepStoppingCriterion maxSteps = findMaxStepsCriterion(sim);   // null if the sim has none
 
-    // Flip the constitutive option both ways before spending any iterations.
-    // If the option can't be set, this throws here, in seconds.
-    sim.println("\nPREFLIGHT: testing the Constitutive Option switch");
-    setConstitutiveOption(sim, sst, true);
-    setConstitutiveOption(sim, sst, false);
-
+    // Only test the requested options before meshing, not on a resumed solution.
     if (preflightOnly) {
-      sim.println("PREFLIGHT OK: parameter '" + ALPHA_PARAM + "' and the SST K-Omega Constitutive Option are usable. No iterations run.");
+      if (currentIteration(sim) > 0) throw new Error("run.java: use a fresh iteration-0 template");
+      if (SWITCH_MODEL) {
+        sim.println("\nPREFLIGHT: testing requested SST Constitutive Options");
+        for (boolean qcr : STAGE_QCR) setConstitutiveOption(sim, sst, qcr);
+        setConstitutiveOption(sim, sst, STAGE_QCR[0]);
+      }
+      sim.println("PREFLIGHT OK: parameter '" + ALPHA_PARAM + "' and requested model settings are usable. No iterations run.");
       writeFlag(sim, PREFLIGHT_OK_FLAG);
       return;
     }
@@ -117,6 +123,20 @@ public class run extends StarMacro {
       sim.println("\nRESUMING from the autosave at iteration " + done + " of " + total);
     }
 
+    if (!resuming && currentIteration(sim) > 0)
+      throw new Error("run.java: staged runs require a fresh iteration-0 template (or a checkpoint chosen by Pace)");
+    if (done < 0 || done > total)
+      throw new Error("run.java: checkpoint iteration is outside the stage schedule: " + done);
+    // Discard stage reports from any later iteration if the solver rolled back.
+    int end = 0;
+    for (int i = 0; i < STAGE_ITERS.length; i++) {
+      end += STAGE_ITERS[i];
+      if (!resuming || end > done) {
+        try { Files.deleteIfExists(stageReport(dir, i).toPath()); }
+        catch (java.io.IOException ex) { throw new Error("Could not remove stale stage report", ex); }
+      }
+    }
+
     long solveNanos = 0;
     int solveIters = 0;
     int cumulative = 0;
@@ -125,22 +145,25 @@ public class run extends StarMacro {
       cumulative += STAGE_ITERS[i];
 
       if (done >= cumulative) {
-        sim.println(String.format("\n=== STAGE %d of %d (alpha = %.4g deg): already complete, skipped ===", i + 1, STAGE_ALPHA.length, STAGE_ALPHA[i]));
+        sim.println(String.format("\n=== STAGE %d of %d (%s = %.4g): already complete, skipped ===", i + 1, STAGE_ALPHA.length, ALPHA_PARAM, STAGE_ALPHA[i]));
+        // A preemption can occur after a stage-end autosave but before its report.
+        // If the loaded checkpoint is exactly at this boundary, capture it now.
+        if (done == cumulative && !stageReport(dir, i).isFile()) exportStageReports(sim, dir, i);
         continue;
       }
 
-      sim.println(String.format("\n=== STAGE %d of %d: alpha = %.4g deg, %d iterations (ends at iteration %d), constitutive = %s%s ===",
-          i + 1, STAGE_ALPHA.length, STAGE_ALPHA[i], STAGE_ITERS[i], cumulative, STAGE_QCR[i] ? "QCR" : "Linear",
+      sim.println(String.format("\n=== STAGE %d of %d: %s = %.4g, %d iterations (ends at iteration %d), constitutive = %s%s ===",
+          i + 1, STAGE_ALPHA.length, ALPHA_PARAM, STAGE_ALPHA[i], STAGE_ITERS[i], cumulative, SWITCH_MODEL ? (STAGE_QCR[i] ? "QCR" : "Linear") : "as in file",
           done > stageStart ? ", resuming at iteration " + done : ""));
 
       alpha.getQuantity().setValue(STAGE_ALPHA[i]);
       sim.println(String.format("    %s = %.8g %s", ALPHA_PARAM,
           alpha.getQuantity().getRawValue(), alpha.getQuantity().getUnits().getPresentationName()));
 
-      setConstitutiveOption(sim, sst, STAGE_QCR[i]);
+      if (SWITCH_MODEL) setConstitutiveOption(sim, sst, STAGE_QCR[i]);
 
       // Keep the Maximum Steps criterion in step with the schedule so it can
-      // never cut a stage short (and the saved sim reads 2500, not the old value)
+      // never cut a stage short (and the saved sim reads the schedule total, not the old value)
       if (maxSteps != null) {
         maxSteps.setMaximumNumberSteps(cumulative);
       }
@@ -158,6 +181,7 @@ public class run extends StarMacro {
           throw new Error("run.java: the solver did not advance (asked for " + n + " iterations at iteration " + done
               + "); a stopping criterion in the sim may already be satisfied");
         }
+        if (advanced > n) throw new Error("run.java: solver stepped past the requested stage boundary");
         done += advanced;
         solveNanos += dt;
         solveIters += advanced;
@@ -167,10 +191,41 @@ public class run extends StarMacro {
         sim.println(String.format("    [progress] iteration %d / %d   (%.1f s/iteration over the last chunk, %.1f s/iteration average; about %.1f h left at this pace)",
             done, total, dt / 1e9 / advanced, secPerIter, remainingH));
       }
+      exportStageReports(sim, dir, i);
     }
 
     sim.println("\nStaged run finished after " + cumulative + " iterations.");
     writeFlag(sim, FINISHED_FLAG);
+  }
+
+  // Save actual report values at each stage boundary, before changing the parameter.
+  // Keep a separate atomic snapshot per stage so recovery never appends duplicates.
+  private File stageReport(File dir, int index) {
+    return new File(dir, String.format(java.util.Locale.ROOT, "stage_%03d_reports.out", index + 1));
+  }
+
+  private void exportStageReports(Simulation sim, File dir, int index) {
+    File target = stageReport(dir, index);
+    File tmp = new File(dir, target.getName() + ".tmp");
+    try {
+      try (BufferedWriter writer = Files.newBufferedWriter(tmp.toPath(), StandardCharsets.UTF_8)) {
+        for (Report report : sim.getReportManager().getObjectsOf(Report.class)) {
+          try {
+            report.printReport();
+            double value = report.getReportMonitorValue();
+            String units = report.getUnits().getPresentationName();
+            writer.write(report.getPresentationName() + ", " + (Double.isFinite(value) ? Double.toString(value) : "ERROR") + ", " + units);
+            writer.newLine();
+          } catch (Exception ex) {
+            sim.println("WARNING: stage report '" + report.getPresentationName() + "' unavailable: " + ex);
+          }
+        }
+      }
+      Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+      sim.println("Saved stage reports: " + target.getPath());
+    } catch (Exception ex) {
+      sim.println("WARNING: could not export stage " + (index + 1) + " reports: " + ex);
+    }
   }
 
   /** Creates an empty marker file next to the sim. */
