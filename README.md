@@ -106,6 +106,4 @@ for test in tests/*.mjs; do node "$test"; done
 
 **Current release: v1.0.4.** The latest offline verification passed 67 Python regression tests and five JavaScript suites. Live SSH/Phoenix, STAR-CCM+, and native Windows execution still require acceptance testing. See [FIXES.md](FIXES.md) for the release history and verification scope.
 
----
 
-Developed by **Sabir Mohammed** for GT Supersonics. RBV staged simulation scripts contributed by **Akash**.
