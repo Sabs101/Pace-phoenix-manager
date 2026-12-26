@@ -78,11 +78,3 @@ Pace Manager runs locally and communicates with Phoenix over SSH/SFTP. Computati
 
 The application source is in [pace_app](pace_app/), simulation macros and scripts in [rbv_scripts](rbv_scripts/) and [pace_app/macros](pace_app/macros/), and development tests in [tests](tests/).
 
-## v1.0.5 — recovery bug fix
-
-- Corrects inherited Slurm memory variables during automatic recovery.
-- Updates compatible idle-run launchers and watchers when you select **Start again**; existing checkpoints and solver settings are preserved.
-- Distinguishes scheduler preemption, solver startup failures, and genuine numerical instability, using the current job's logs rather than old warnings.
-- Keeps previous convergence history visible and labelled when the current solver has not started.
-
-The offline regression suite passed 82 Python tests and five JavaScript suites, including simulated 96-rank checkpoint recovery. Live Phoenix/SSH, STAR-CCM+, and native Windows acceptance testing is still required. Development tests are kept in the repository rather than this runtime ZIP.
