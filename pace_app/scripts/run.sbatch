@@ -11,6 +11,9 @@
 #SBATCH --output=case_%a/slurm-%A_%a.out
 #SBATCH --mail-type=END,FAIL
 #SBATCH --mail-user=@@EMAIL@@
+
+# PACE_ATTEMPT_V1
+echo "PACE_ATTEMPT job=${SLURM_JOB_ID:-unknown} restart=${SLURM_RESTART_COUNT:-0}"
 #
 # Runs one case per array task, inside <run folder>/case_N. Written by the Pace app.
 # If the job is stopped early, recover.sbatch submits it again and it carries on
@@ -60,6 +63,16 @@ fi
 # PACE_SHARED_MACHINEFILE_V1
 # Keep the hostname list on shared scratch, not a compute node's local /tmp.
 pace_make_machinefile() {
+  # PACE_SLURM_MEMORY_V1
+  # CPU jobs request --mem-per-cpu. A nested sbatch can inherit a watcher's
+  # per-node memory variable; keep the allocated CPU setting, not the stale one.
+  # If Slurm supplied only a per-node allocation, retain it. Never change SBATCH
+  # requests or the actual allocation.
+  if [ -n "${SLURM_MEM_PER_CPU:-}" ]; then
+    unset SLURM_MEM_PER_NODE SLURM_MEM_PER_GPU
+  else
+    unset SLURM_MEM_PER_CPU SLURM_MEM_PER_GPU
+  fi
   local expected="${SLURM_NTASKS:-}" 
   if ! [[ "$expected" =~ ^[1-9][0-9]*$ ]]; then
     echo "ERROR: invalid SLURM_NTASKS; cannot build machinefile" >&2

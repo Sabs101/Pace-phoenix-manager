@@ -189,6 +189,11 @@ def main(root, only=""):
                 # present an older, failed job as the current attempt.
                 case["job"] = None
                 case["submission_pending"] = True
+            job = case["job"] or {}
+            if job.get("state") == "FAILED" and re.fullmatch(r"\d+_\d+", job.get("id", "")):
+                stdout = text(os.path.join(folder, "case_%d" % number, "slurm-" + job["id"] + ".out"), 60000)
+                latest = re.split(r"(?m)^(?:Begin Slurm Prolog:|PACE_ATTEMPT job=)", stdout)[-1]
+                case["startup_failed"] = bool(re.search(r"machinefile generation failed|srun:\s*fatal:.*mutually exclusive", latest, re.I))
             case["watched"] = (folder, number) in watchers
             started = stamp(os.path.join(folder, "case_%d" % number, ".pace_recovery_start"))
             case_stop = stamp(os.path.join(folder, ".pace_stop_case_%d" % number))

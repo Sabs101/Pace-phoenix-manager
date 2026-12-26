@@ -501,6 +501,9 @@ BETA_SBATCH_TEMPLATE = r"""#!/bin/bash
 #SBATCH --mail-type=BEGIN,END,FAIL
 #SBATCH --mail-user=@@EMAIL@@
 
+# PACE_ATTEMPT_V1
+echo "PACE_ATTEMPT job=${SLURM_JOB_ID:-unknown} restart=${SLURM_RESTART_COUNT:-0}"
+
 ROOT=${SLURM_SUBMIT_DIR}
 CASEDIR=${ROOT}/@@RESULTS@@/case_0
 SIMFILE=@@PREFIX@@_beta.sim
@@ -571,6 +574,16 @@ CRASHED=0
 # PACE_SHARED_MACHINEFILE_V1
 # Keep the hostname list on shared scratch, not a compute node's local /tmp.
 pace_make_machinefile() {
+  # PACE_SLURM_MEMORY_V1
+  # CPU jobs request --mem-per-cpu. A nested sbatch can inherit a watcher's
+  # per-node memory variable; keep the allocated CPU setting, not the stale one.
+  # If Slurm supplied only a per-node allocation, retain it. Never change SBATCH
+  # requests or the actual allocation.
+  if [ -n "${SLURM_MEM_PER_CPU:-}" ]; then
+    unset SLURM_MEM_PER_NODE SLURM_MEM_PER_GPU
+  else
+    unset SLURM_MEM_PER_CPU SLURM_MEM_PER_GPU
+  fi
   local expected="${SLURM_NTASKS:-}" 
   if ! [[ "$expected" =~ ^[1-9][0-9]*$ ]]; then
     echo "ERROR: invalid SLURM_NTASKS; cannot build machinefile" >&2
@@ -712,6 +725,13 @@ def build_rbv_sbatch(job, account, nodes, ntasks, mem, walltime, qos, array, ema
     return out
 
 
+CLEAN_SUBMIT_ENV = """# PACE_CLEAN_SUBMIT_V1
+# A dependent watcher has its own memory allocation. Never export it into
+# another allocation. Respect the next job's own SBATCH directives.
+unset SLURM_MEM_PER_CPU SLURM_MEM_PER_GPU SLURM_MEM_PER_NODE
+unset SBATCH_MEM SBATCH_MEM_PER_CPU SBATCH_MEM_PER_GPU SBATCH_MEM_PER_NODE"""
+
+
 def build_rbv_recovery_script():
     return r'''#!/bin/bash
 set -eu
@@ -743,13 +763,14 @@ find "$case_dir" -maxdepth 1 -name '*@*.sim' -type f -size +0c -print -quit | gr
 # Refuse to submit if a solver task for this case is already active.
 queue=$(squeue -h -r -u "$USER" -o '%i|%Z|%j') || exit 1
 if printf '%s\n' "$queue" | awk -F'|' -v d="$PWD" -v c="$case_id" '$2==d && $3!="pace-rbv-recovery" && $1 ~ ("_" c "$") {found=1} END {exit !found}'; then exit 0; fi
+@@CLEAN_SUBMIT_ENV@@
 new=$(sbatch --parsable --array="$case_id" rbv_run.sbatch)
 new=${new%%;*}
 printf '%s\n' "$((n+1))" > "$case_dir/resubmit_count"
 echo "Recovery $((n+1))/10: $parent -> ${new}_$case_id"
 # Register next independent watcher before leaving this allocation.
 sbatch --dependency="afterany:${new}_$case_id" --array="$case_id" rbv_recovery.sbatch "${new}_$case_id" "$case_id"
-'''
+'''.replace("@@CLEAN_SUBMIT_ENV@@", CLEAN_SUBMIT_ENV)
 
 
 def parse_array_range(spec):

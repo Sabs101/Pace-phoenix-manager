@@ -364,7 +364,7 @@ def check(cluster, spec):
         add("ok" if len(cases) <= 20 else "warn", f"{len(cases)} cases, {min(spec['at_once'], len(cases))} at a time",
             f"Each solved file is often 2 to 6 GB, so expect about {len(cases) * 2:,} to {len(cases) * 6:,} GB on PACE.")
     files, script, _ = build_files(spec)
-    _, err, status = cluster.run(f"cd {shlex.quote(cluster.scratch)} && sbatch --test-only <<'PACE_EOF'\n{files[script]}\nPACE_EOF\n")
+    _, err, status = cluster.run(f"set -e\ncd {shlex.quote(cluster.scratch)}\n{engine.CLEAN_SUBMIT_ENV}\nsbatch --test-only <<'PACE_EOF'\n{files[script]}\nPACE_EOF\n")
     if status != 0:
         add("stop", "PACE won't accept this job", plain_slurm(err))
     else:
@@ -486,6 +486,7 @@ def submit(cluster, spec, request_id=None):
     setup = f"""set -e
 cd {q(folder)}
 # Only a refusal *before* any real sbatch call permits cleanup.
+{engine.CLEAN_SUBMIT_ENV}
 if ! sbatch --test-only {q(script)}; then echo PACE_REJECTED_BEFORE_SUBMIT; exit 41; fi
 link() {{ ln "$1" "$2" 2>/dev/null || cp "$1" "$2"; }}
 link {q(cluster.path(spec['sim']))} base.sim
@@ -543,7 +544,7 @@ done <<< "$queue"
 
 def _submit_lines(script, watcher, cases, array=""):
     listed = " ".join(map(str, cases))
-    lines = [f"for i in {listed}; do touch case_$i/.pace_recovery_start case_$i/.pace_submit_pending; done",
+    lines = [engine.CLEAN_SUBMIT_ENV, f"for i in {listed}; do touch case_$i/.pace_recovery_start case_$i/.pace_submit_pending; done",
              "touch submitted.flag",
              f"job=$(sbatch --parsable {array} {shlex.quote(script)}); job=${{job%%;*}}",
              '[[ "$job" =~ ^[0-9]+$ ]] || { echo "Invalid submission receipt" >&2; exit 44; }',
@@ -609,16 +610,24 @@ def stop(cluster, run_id, case=None):
 
 def upgrade_machinefile_script(text):
     """Patch older app-generated jobs in place, preserving macros and checkpoint logic."""
-    if "# PACE_SHARED_MACHINEFILE_V1" in text:
-        return text
     template = (HERE / "scripts" / "run.sbatch").read_text(encoding="utf-8")
     block = template.split("# PACE_SHARED_MACHINEFILE_V1", 1)[1].split("\n\nLOG=", 1)[0]
     block = "# PACE_SHARED_MACHINEFILE_V1" + block
     pattern = r'^MACHINEFILE="\$\{TMPDIR:-/tmp\}/machinefile\.\$\{SLURM_JOB_ID\}"\n(?:[^\n]+\n)*?(?:NP=\$\(wc -l < "\$\{MACHINEFILE\}"\)|SLURM_NTASKS=\$\(wc -l < "\$MACHINEFILE"\))'
-    updated, count = re.subn(pattern, lambda _: block, text, count=1, flags=re.M)
+    updated, count = (text, 0) if "# PACE_SHARED_MACHINEFILE_V1" in text else re.subn(pattern, lambda _: block, text, count=1, flags=re.M)
     if count:
         updated = updated.replace('-np "$SLURM_NTASKS"', '-np "$NP"')
         updated = updated.replace('rm -f "${MACHINEFILE}"', 'pace_cleanup_machinefile')
+    if "# PACE_SHARED_MACHINEFILE_V1" in updated:
+        if "# PACE_SLURM_MEMORY_V1" not in updated:
+            memory = template.split("pace_make_machinefile() {\n", 1)[1].split('  local expected=', 1)[0]
+            updated = updated.replace("pace_make_machinefile() {\n", "pace_make_machinefile() {\n" + memory, 1)
+        if "# PACE_ATTEMPT_V1" not in updated:
+            attempt = "# PACE_ATTEMPT_V1" + template.split("# PACE_ATTEMPT_V1", 1)[1].split("\n\n", 1)[0] + "\n"
+            directives = list(re.finditer(r"^#SBATCH[^\n]*\n", updated, re.M))
+            if directives:
+                pos = directives[-1].end()
+                updated = updated[:pos] + "\n" + attempt + updated[pos:]
     return updated
 
 
@@ -714,6 +723,8 @@ def _upgrade_watcher(text):
                             'rm -f "$case_dir/.pace_submit_pending"', 1)
         # The next watcher may be refused even though the solver was accepted.
         text = re.sub(r'(?m)^(sbatch --dependency=.*)$', r'if \1; then rm -f "$case_dir/.pace_watcher_missing"; else touch "$case_dir/.pace_watcher_missing"; exit 1; fi', text, count=1)
+    if "# PACE_CLEAN_SUBMIT_V1" not in text:
+        text = text.replace('new=$(sbatch --parsable --array="$case_id"', engine.CLEAN_SUBMIT_ENV + '\nnew=$(sbatch --parsable --array="$case_id"', 1)
     return text
 
 
@@ -780,8 +791,8 @@ def restart(cluster, run_id, cases, changes=None, *, recover_missing=()):
         if json.loads(manifest_raw) != manifest:
             raise PaceError("Run settings changed", "Refresh and try again.", code="busy")
         if original != updated:
-            if "# PACE_SHARED_MACHINEFILE_V1" not in original and "# PACE_SHARED_MACHINEFILE_V1" in updated:
-                backup = f"{script}.before-machinefile-fix"
+            if "# PACE_SLURM_MEMORY_V1" not in original and "# PACE_SLURM_MEMORY_V1" in updated:
+                backup = f"{script}.before-" + ("machinefile-fix" if "# PACE_SHARED_MACHINEFILE_V1" not in original else "memory-fix")
                 if not exists(sftp, f"{folder}/{backup}"):
                     # Unique staging file, published only under the remote lock.
                     pending = f".pace-{nonce}-backup"
@@ -803,7 +814,7 @@ def restart(cluster, run_id, cases, changes=None, *, recover_missing=()):
     cleanup = "trap " + shlex.quote(cleanup) + " EXIT"
     # If a resource edit or migration changes a shared script, every case must be idle.
     all_idle = resource_change or original != updated or (watcher and before != after)
-    preflight = f"sbatch --test-only {array} {shlex.quote(candidate)} || {{ echo PACE_RESTART_REJECTED >&2; exit 49; }}"
+    preflight = f"{engine.CLEAN_SUBMIT_ENV}\nsbatch --test-only {array} {shlex.quote(candidate)} || {{ echo PACE_RESTART_REJECTED >&2; exit 49; }}"
     # Leave all completion flags intact on a failed preflight. Only the
     # selected incomplete cases are reopened; preserve their checkpoints,
     # logs, stage reports and any surviving output files.
@@ -906,6 +917,9 @@ def describe(case, run, now, queue_problem=False):
         return {"state": "queued", "label": "Submitted", "progress": 0.0, "minutes_left": None}
     if not slurm and run.get("kind") == "existing":
         return {"state": "stopped", "label": "Not running", "progress": progress, "minutes_left": None}
+    if case.get("startup_failed"):
+        return {"state": "failed", "label": "Recovery failed before solving" if case.get("checkpoint") else "Failed to start the solver",
+                "progress": progress, "minutes_left": None}
     during = {"parameters": " before meshing", "meshing": " while meshing", "solving": " while solving", "saving": " while saving"}.get(stage, "")
     return {"state": "failed", "label": "Failed" + during, "progress": progress, "minutes_left": None}
 

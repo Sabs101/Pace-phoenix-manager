@@ -303,7 +303,9 @@ def get_case(app, s, request, body):
             return out
         out["native_plots"] = plot_files.native_plots(entries)
         logs = [a for a in entries if re.fullmatch(r"starccm_.*\.log", a.filename)]
-        slurm = sorted((a for a in entries if re.fullmatch(r"slurm-.*\.out", a.filename)), key=lambda a: a.st_mtime)
+        job = case.get("job") or {}
+        slurm_name, slurm_text, solver_name = failures.current_attempt(
+            entries, job.get("id", ""), lambda name: read_text(sftp, f"{folder}/{name}", 60_000))
         if logs:
             history = engine.update_case_history(sftp, folder, logs, s.logs.get((run_id, number)))
             s.logs[(run_id, number)] = history
@@ -317,8 +319,15 @@ def get_case(app, s, request, body):
                     out["plots"]["previous_attempt"] = True
             if history["unresolved_headers"]:
                 out["warning"] += (" " if out["warning"] else "") + "Some solver rows had an unusual layout and were left out of the plots."
-        elif slurm:
-            out["lines"], out["source"] = read_text(sftp, f"{folder}/{slurm[-1].filename}", 8000).splitlines()[-25:], slurm[-1].filename
+        if slurm_name and not solver_name:
+            # A recovery can fail before STAR creates a log. Show the new
+            # allocation's output, not stale solver rows, while retaining plots.
+            out["lines"], out["source"] = slurm_text.splitlines()[-25:], slurm_name
+        elif solver_name and out["source"] != solver_name:
+            out["lines"], out["source"] = read_text(sftp, f"{folder}/{solver_name}", 20_000).splitlines()[-25:], solver_name
+        if logs and (job.get("id") or slurm_name) and not solver_name and out["plots"]:
+            out["plots"]["previous_attempt"] = True
+            out["warning"] = "No solver log could be matched to the current attempt. The plots show previous-attempt data."
         if logs and run["kind"] == "rbv":                       # these scripts carry on past a wrong name, so say it here
             first = min(logs, key=lambda a: a.st_mtime)
             with sftp.open(f"{folder}/{first.filename}", "rb") as f:
@@ -327,13 +336,14 @@ def get_case(app, s, request, body):
         if any(a.filename == "reports.out" for a in entries):
             out["reports"] = engine.parse_reports(read_text(sftp, f"{folder}/reports.out"))
         if case["state"] == "failed":
-            text = ""
-            if slurm:
-                text += read_text(sftp, f"{folder}/{slurm[-1].filename}", 60_000)
-            if logs:
-                newest = max(logs, key=lambda a: a.st_mtime)
-                text += "\n" + read_text(sftp, f"{folder}/{newest.filename}", 400_000)
-            out["failure"] = failures.explain(text, (case.get("job") or {}).get("state", ""))
+            current_solver = read_text(sftp, f"{folder}/{solver_name}", 400_000) if solver_name else ""
+            report = failures.explain(current_solver, job.get("state", ""), slurm_log=slurm_text)
+            out["failure"] = report
+            if slurm_name and (not solver_name or (report["line"] and report["line"] in slurm_text)):
+                out["lines"], out["source"] = slurm_text.splitlines()[-25:], slurm_name
+                report["source"] = slurm_name
+            elif solver_name:
+                report["source"] = solver_name
     return out
 
 
@@ -395,14 +405,30 @@ def plot_data(df, points=8000):
 def get_log(app, s, request, body):
     run_id, number = request.path_params["run"], int(request.path_params["case"])
     cluster = s.need()
-    _one(s, run_id)
+    run = _one(s, run_id)
+    case = next((c for c in run["cases"] if str(c["case"]) == str(number)), None)
+    if case is None:
+        raise PaceError("That case doesn't exist", code="missing")
     folder = cluster.path(f"{runs.RUNS}/{run_id}/case_{number}")
     lines = min(5000, max(20, int(request.query_params.get("lines", 500))))
     with cluster.sftp() as sftp:
         names = sorted((a for a in sftp.listdir_attr(folder) if re.fullmatch(r"(starccm_.*\.log|slurm-.*\.out)", a.filename)), key=lambda a: a.st_mtime)
         if not names:
             return {"name": "", "lines": [], "names": []}
-        wanted = request.query_params.get("name") or next((a.filename for a in reversed(names) if a.filename.startswith("starccm")), names[-1].filename)
+        wanted = request.query_params.get("name")
+        if not wanted:
+            job = case.get("job") or {}
+            slurm_name, slurm_text, solver_name = failures.current_attempt(
+                names, job.get("id", ""), lambda name: read_text(sftp, f"{folder}/{name}", 60_000))
+            wanted = solver_name or slurm_name
+            if case["state"] == "failed" and slurm_name and solver_name:
+                solver_text = read_text(sftp, f"{folder}/{solver_name}", 400_000)
+                report = failures.explain(solver_text, job.get("state", ""), slurm_log=slurm_text)
+                if report["line"] and report["line"] in slurm_text:
+                    wanted = slurm_name
+            # Permit older files to be inspected if a new job has not written
+            # anything yet, but never use those files to diagnose the new job.
+            wanted = wanted or names[-1].filename
         if wanted not in [a.filename for a in names]:
             raise PaceError("That log doesn't exist", code="missing")
         text = read_text(sftp, f"{folder}/{wanted}", lines * 400)

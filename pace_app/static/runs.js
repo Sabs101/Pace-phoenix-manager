@@ -247,12 +247,12 @@ function openRun(root, runId, caseId, app, changed) {
     }
     slot("work", "open", () => { parts = { plot: plotViewer({runId, caseNumber:loadedCase.case.case, createLive:()=>livePlotPart({runName:run.name, caseNumber:loadedCase.case.case, view, getGoal:()=>loadedCase.case.iterations})}), tail: tailPart() }; return h("div", { class: "solver-work" }, parts.plot.el, parts.tail.el); });
     parts.plot.update(data, loadedCase.native_plots || [], ACTIVE.includes(loadedCase.case.state));
-    parts.tail.update(lines, loadedCase.warning);
+    parts.tail.update(lines, loadedCase.warning, loadedCase.source);
   }
 
   function tailPart() {
-    const box=h("pre",{class:"lines",tabindex:"0","aria-label":"Latest log lines"}),note=h("p",{class:"quiet small"});
-    const el=h("details",{class:"solver-log"},h("summary",{},"Solver log"),h("div",{class:"block-head"},h("span",{class:"quiet small"},"Latest 25 lines"),h("button",{class:"link",type:"button",onclick:fullLog},"Full log")),box,note);
+    const box=h("pre",{class:"lines",tabindex:"0","aria-label":"Latest log lines"}),note=h("p",{class:"quiet small"}),label=h("span",{class:"quiet small"},"Latest 25 lines");
+    const el=h("details",{class:"solver-log"},h("summary",{},"Solver / Slurm log"),h("div",{class:"block-head"},label,h("button",{class:"link",type:"button",onclick:fullLog},"Full log")),box,note);
     let latest=[], warning="", last=null;
     function render(){
       if(!el.open)return;
@@ -263,7 +263,7 @@ function openRun(root, runId, caseId, app, changed) {
       if(follow)requestAnimationFrame(()=>{box.scrollTop=box.scrollHeight;});
     }
     el.addEventListener("toggle",render);
-    return {el,update(lines,w){latest=lines;warning=w||"";render();}};
+    return {el,update(lines,w,source){latest=lines;warning=w||"";label.textContent=source?"Latest 25 lines · "+source:"Latest 25 lines";render();}};
   }
 
   async function fullLog() {

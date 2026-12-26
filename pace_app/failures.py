@@ -44,7 +44,7 @@ KNOWN = [
      "The mesh couldn't be split across the cores",
      "STAR-CCM+ couldn't divide the mesh at this core count, often because of the prism layers.",
      "Run it again with fewer cores, or simplify the prism layers in STAR-CCM+."),
-    (r"[Ff]loating point exception|\bNaN\b.*[Rr]esidual|[Dd]iverged|AMG solve rejected",
+    (r"[Ff]loating point exception|\bNaN\b.*[Rr]esidual|[Dd]iverged",
      "The solution became unstable",
      "The solver's numbers grew out of control, which usually means it started too aggressively.",
      "Run it again with CFL number set to Ramp up slowly. If it still fails, check the mesh near small gaps "
@@ -73,7 +73,12 @@ KNOWN = [
      "STAR-CCM+ could not use the Slurm machine file",
      "The parallel solver could not read its host list or the allocation did not return the expected ranks. Older Pace scripts placed the file in node-local /tmp.",
      "Use the updated Pace app and Start again from the last checkpoint. The new launcher creates the host list on shared scratch. If it still fails, send the log to PACE support."),
-    # "Cannot evaluate expression" is left out on purpose: healthy runs print it too.
+    (r"(?i:Connection to [^\n]+ closed by remote host|Server process exited with code\s*:\s*255)",
+     "The parallel solver connection was interrupted",
+     "STAR-CCM+ lost a remote connection or its server exited. The log alone does not establish why.",
+     "Check the Slurm job state first. If the case is idle, start again from its available checkpoint."),
+    # "Cannot evaluate expression" and adaptive "AMG solve rejected" warnings
+    # can occur during healthy runs; neither proves a fatal solver failure.
 ]
 
 # Running the same thing again can't help with any of these.
@@ -91,7 +96,7 @@ def _fix(title):
 _STATES = {
     "TIMEOUT": ("The run hit its time limit", "It needed longer than the time you gave it.",
                 "Start it again with a longer time limit. Recovery requires an available checkpoint."),
-    "PREEMPTED": ("The free queue interrupted this run too many times", "PACE gave its computers to paid work.",
+    "PREEMPTED": ("PACE preempted this run", "The scheduler interrupted the allocation before the simulation finished.",
                   "Start it again later. Recovery requires an available checkpoint."),
     "OUT_OF_MEMORY": KNOWN[3][1:],
     "NODE_FAIL": ("A PACE computer dropped out", "The machine running the case failed. It wasn't caused by your setup.",
@@ -99,23 +104,105 @@ _STATES = {
 }
 
 
-def explain(log, job_state=""):
-    """{title, why, next, line} for a failed case. `line` is the evidence from the log, or ""."""
-    if job_state == "OUT_OF_MEMORY":
-        title, why, todo = _STATES[job_state]
-        return {"title": title, "why": why, "next": todo, "line": "", "known": True, "fix": "memory"}
-    for pattern, title, why, todo in KNOWN:
-        m = re.search(pattern, log)
-        if m:
-            start = log.rfind("\n", 0, m.start()) + 1
-            end = log.find("\n", m.end())
-            return {"title": title, "why": why, "next": todo, "known": True, "fix": _fix(title),
-                    "line": log[start:end if end != -1 else None].strip().split("[pace] ")[-1][:400]}
+MEMORY_CONFLICT = (
+    r"(?i:SLURM_MEM_PER_CPU[^\n]*SLURM_MEM_PER_(?:GPU|NODE)[^\n]*mutually exclusive|"
+    r"(?:--mem-per-cpu|SLURM_MEM_PER_NODE)[^\n]*mutually exclusive)",
+    "Conflicting Slurm memory settings",
+    "The solver could not start because Slurm received incompatible memory settings, "
+    "usually inherited from an automatic recovery job. This is not numerical instability.",
+    "Start again using the updated Pace app. It clears the inherited settings and preserves "
+    "the simulation's original resource request and available checkpoint."
+)
+
+
+def explain(log, job_state="", *, slurm_log=""):
+    """Diagnose only the current attempt. Confirmed scheduler states take precedence."""
+    job_state = job_state.split()[0].rstrip("+") if job_state else ""
     if job_state in _STATES:
         title, why, todo = _STATES[job_state]
-        return {"title": title, "why": why, "next": todo, "line": "", "known": True, "fix": "again"}
-    errors = [l.strip() for l in log.splitlines() if re.search(r"\berror\b|exception", l, re.I) and not re.search(r"Design Simcenter STAR-CCM\+ simulation completed", l, re.I)]
+        return {"title": title, "why": why, "next": todo, "line": "", "known": True, "fix": _fix(title)}
+    # A startup failure is stronger evidence than even a real error in solver
+    # output. Treat the memory conflict as more specific than its machinefile
+    # error consequence.
+    machinefile = next(entry for entry in KNOWN if "machinefile generation failed" in entry[0])
+    candidates = ((MEMORY_CONFLICT, slurm_log + "\n" + log), (machinefile, slurm_log))
+    candidates += tuple((entry, log + "\n" + slurm_log) for entry in KNOWN)
+    for (pattern, title, why, todo), source in candidates:
+        m = re.search(pattern, source)
+        if m:
+            start = source.rfind("\n", 0, m.start()) + 1
+            end = source.find("\n", m.end())
+            return {"title": title, "why": why, "next": todo, "known": True, "fix": _fix(title),
+                    "line": source[start:end if end != -1 else None].strip().split("[pace] ")[-1][:400]}
+    errors = [l.strip() for l in (log + "\n" + slurm_log).splitlines() if re.search(r"\berror\b|exception", l, re.I)
+              and not re.search(r"Design Simcenter STAR-CCM\+ simulation completed", l, re.I)]
     return {"title": "The case stopped with an error the app doesn't recognize",
-            "why": "The last error in the log is shown below." if errors else "The log doesn't name an error.",
-            "next": "Read the latest lines, or send the log to a teammate who knows STAR-CCM+.",
+            "why": "The last error in the current attempt is shown below." if errors else "No specific fatal error was found in the current attempt.",
+            "next": "Read the latest Slurm and solver logs, or send them to a teammate who knows STAR-CCM+.",
             "line": errors[-1][:400] if errors else "", "known": False, "fix": "again"}
+
+
+SOLVER_NAME = re.compile(r"starccm_(\d+)(?:_r(\d+)(?:_try(\d+))?)?\.log")
+SLURM_NAME = re.compile(r"slurm-(\d+)(?:_(\d+))?\.out")
+ATTEMPT = re.compile(r"(?m)^PACE_ATTEMPT job=(\d+) restart=(\d+)\s*$")
+PROLOG = re.compile(r"(?m)^Begin Slurm Prolog:.*$")
+
+
+def current_attempt(entries, job_id, read):
+    """Return (Slurm filename, current Slurm text, solver filename).
+
+    Array task IDs in sacct and the real SLURM_JOB_ID in a solver filename
+    need not agree. Use the launch receipt/prolog to bridge them. Never
+    attach a previous job's solver log just because it is the latest .log.
+    """
+    solver = {a.filename: SOLVER_NAME.fullmatch(a.filename) for a in entries if SOLVER_NAME.fullmatch(a.filename)}
+    stdout = {a.filename: SLURM_NAME.fullmatch(a.filename) for a in entries if SLURM_NAME.fullmatch(a.filename)}
+    slurm_name = ""
+    if job_id:
+        expected = f"slurm-{job_id}.out"
+        if expected in stdout:
+            slurm_name = expected
+    elif stdout:
+        slurm_name = max(stdout, key=lambda n: (int(stdout[n][1]), int(stdout[n][2] or 0)))
+    raw = read(slurm_name) if slurm_name else ""
+    markers = list(ATTEMPT.finditer(raw))
+    prologs = list(PROLOG.finditer(raw))
+    actual, restart = "", None
+    if markers and (not prologs or markers[-1].start() > prologs[-1].start()):
+        marker = markers[-1]
+        # Keep the last prolog when present, but not an older allocation.
+        prior = [m.start() for m in prologs if m.start() < marker.start()]
+        current = raw[prior[-1] if prior else marker.start():]
+        # A later attempt marker without a new prolog still marks a new launch.
+        if len(markers) > 1 and markers[-2].start() >= (prior[-1] if prior else marker.start()):
+            current = raw[marker.start():]
+        actual, restart = marker[1], int(marker[2])
+    else:
+        current = raw[prologs[-1].start():] if prologs else raw
+        real = re.search(r"(?m)^Job ID:\s*(\d+)\s*$", current)
+        actual = real[1] if real else ""
+    # An unambiguous reference printed by the wrapper after STAR exits is
+    # the best legacy link (the machine's real job ID may differ).
+    if not actual:
+        actual = (job_id.split("_")[0] if job_id else stdout[slurm_name][1] if slurm_name else "")
+    candidates = [n for n, m in solver.items()
+                  if (not actual or m[1] == actual) and (restart is None or int(m[2] or 0) == restart)]
+    referenced = [m.group(0) for m in re.finditer(r"starccm_\d+(?:_r\d+(?:_try\d+)?)?\.log", current)
+                  if m.group(0) in solver and (restart is None or m.group(0) in candidates)]
+    if referenced:
+        # Names explicitly referenced by a current attempt, not by history.
+        candidates = referenced
+    elif re.search(MEMORY_CONFLICT[0], current) or re.search(r"machinefile generation failed", current, re.I):
+        # STAR did not launch. In legacy requeue scripts an earlier solver
+        # can have exactly the same job ID as this failed startup.
+        candidates = []
+    elif restart is None and len(prologs) > 1:
+        # Legacy appended stdout: if no explicit reference, don't guess
+        # whether the final requeue ever made it as far as the solver.
+        candidates = []
+    elif job_id and not slurm_name:
+        # Job ID can be the array master rather than the real task ID.
+        # Exact matches only; no fallback to another job's log.
+        candidates = [n for n in candidates if solver[n][1] == actual]
+    name = max(candidates, key=lambda n: (int(solver[n][1]), int(solver[n][2] or 0), int(solver[n][3] or 0))) if candidates else ""
+    return slurm_name, current, name
