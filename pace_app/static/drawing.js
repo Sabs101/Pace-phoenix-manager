@@ -55,9 +55,10 @@ export function pathLine(stages, at, end = "live", labels, home = 0) {
 }
 
 // Independent scientific charts. Native solver exports remain a separate image view.
-// Muted, stable engineering colors; do not assign colors by log column order.
-const PALETTE = {"continuity":"#347b94","energy":"#9c9074","sdr":"#ce9eaf",
-  "tke":"#74966f","x-momentum":"#cbb052","y-momentum":"#bd6365","z-momentum":"#59636b"};
+// Sampled from the solid centers of the supplied STAR-CCM+ residual legend.
+// Stable by residual name, not the order of columns in the log.
+const PALETTE = {"continuity":"#3c738e","energy":"#958e76","sdr":"#d2a9b5",
+  "tke":"#799273","x-momentum":"#d0c170","y-momentum":"#c36366","z-momentum":"#646665"};
 const RESIDUAL_ORDER = Object.keys(PALETTE);
 const EXTRA_COLORS=["#80649a","#b37b45","#437c99","#477c62"];
 const styleKey = name => name.trim().toLowerCase().replace(/\s+residual$/, "");
@@ -149,13 +150,11 @@ export function plot(title, iterations, series, { log, view, goal, yLabel = log 
     const bottom=baseH-B,right=W-R;
     const legendRow=desktop?17*q:18, legendWidth=Math.min(desktop?Math.min(330*q,W-24):W-24,
       Math.max(desktop?132*q:120,Math.ceil(Math.max(...names.map(n=>n.length),1)*font*.57+42*q)));
-    // Use an inset only when the readable legend can physically fit. The
-    // occupancy check below still moves it outside if it would obscure a line.
-    const legendInset=desktop&&names.length<=12&&legendWidth<(right-L)*.48&&
-      names.length*legendRow+12*q<(bottom-T)*.55;
-    const legendCols=legendInset?1:Math.max(1,Math.floor((W-20)/legendWidth));
+    // Stable legend position: no curve can force the chart to change height on a live poll.
+    const legendCols=Math.max(1,Math.min(names.length,Math.floor((W-20)/legendWidth)));
     const legendRows=Math.ceil(names.length/legendCols), legendHeight=legendRows*legendRow+12*q;
-    let H=baseH+(legendInset?0:legendHeight+6*q);
+    const H=baseH+legendHeight+6*q;
+    const residualWidth=desktop?Math.max(3,2.4*q):2.4;
     const [x0,x1] = bounds(), shown = names.filter(n => !view.hidden.has(n));
     const indices = iterations.map((_,k)=>k).filter(k => iterations[k] >= x0 && iterations[k] <= x1);
     // Include neighbouring points for continuous lines at the viewport edges.
@@ -256,7 +255,7 @@ export function plot(title, iterations, series, { log, view, goal, yLabel = log 
         lastPoint=[X(iterations[k]),Y(v)]; d+=`${pen}${lastPoint[0].toFixed(2)} ${lastPoint[1].toFixed(2)}`;pen="L";points++;
       }
       const {color,dash}=curveStyle(n,names.indexOf(n),log);
-      curves.append(s("path",{d,fill:"none",stroke:color,"stroke-width":desktop?Math.max(2.6,1.65*q):1.65,"stroke-dasharray":dash,"stroke-linejoin":"round","data-monitor":n}));
+      curves.append(s("path",{d,fill:"none",stroke:color,"stroke-width":log?residualWidth:desktop?Math.max(2.6,1.65*q):1.65,"stroke-dasharray":dash,"stroke-linejoin":"round","data-monitor":n}));
       if(points===1) curves.append(s("circle",{cx:lastPoint[0],cy:lastPoint[1],r:2.5,fill:color}));
     }
     svg.append(curves);
@@ -264,44 +263,18 @@ export function plot(title, iterations, series, { log, view, goal, yLabel = log 
     svg.append(rule);
     const legend=s("g",{"data-legend":"monitors"});
     legendItems.clear();
-    const legendW=legendInset?legendWidth:legendCols*legendWidth;
-    let lx=(W-legendW)/2,ly=baseH+3*q;
-    if(legendInset){
-      // The preferred upper-right legend must not cover convergence data.
-      // Pick the least occupied corner, favoring the upper right on ties.
-      const inset=16*q,candidates=[[right-legendW-inset,T+inset],[L+inset,T+inset],
-        [right-legendW-inset,bottom-legendHeight-inset],[L+inset,bottom-legendHeight-inset]];
-      const occupancy=([x,y])=>{
-        let hits=0;
-        for(const n of shown)for(let k=from;k<=end;k++){
-          const v=series[n][k];if(!valid(v))continue;
-          const px=X(iterations[k]),py=Y(v);
-          if(px>=x-4&&px<=x+legendW+4&&py>=y-4&&py<=y+legendHeight+4) hits++;
-          if(k>from&&valid(series[n][k-1])){
-            const ax=X(iterations[k-1]),ay=Y(series[n][k-1]);
-            if(Math.min(ax,px)<=x+legendW&&Math.max(ax,px)>=x&&Math.min(ay,py)<=y+legendHeight&&Math.max(ay,py)>=y)hits++;
-          }
-        }
-        return hits;
-      };
-      const scores=candidates.map(occupancy),best=scores.indexOf(Math.min(...scores));
-      if(scores[best]===0) [lx,ly]=candidates[best];
-      else { // Keep all curve segments visible when every corner is occupied.
-        H=baseH+legendHeight+6*q;
-        svg.setAttribute("viewBox",`0 0 ${W} ${H}`);
-        paper.setAttribute("height",H);
-      }
-    }
+    const legendW=legendCols*legendWidth;
+    const lx=(W-legendW)/2,ly=baseH+3*q;
     legend.append(s("rect",{x:lx,y:ly,width:legendW,height:legendHeight,rx:2,fill:"#fff",stroke:"#7a8588","stroke-width":.9}));
     names.forEach((n,index)=>{
       const active=!view.hidden.has(n), {color,dash}=curveStyle(n,index,log);
-      const col=legendInset?0:index%legendCols,row=legendInset?index:Math.floor(index/legendCols);
+      const col=index%legendCols,row=Math.floor(index/legendCols);
       const x=lx+col*legendWidth+4*q,y=ly+6*q+row*legendRow;
       const cap=Math.max(5,Math.floor((legendWidth-34*q)/(font*.57))), text=n.length>cap?n.slice(0,cap-1)+"…":n;
       const item=s("g",{"data-legend-monitor":n,role:"checkbox",tabindex:"0","aria-label":"Show "+n,"aria-checked":String(active),class:"chart-legend-item",opacity:active?1:.48},
         s("title",{},n+" — toggle curve"),
         s("rect",{x,y,width:legendWidth-8*q,height:legendRow,fill:"#fff","fill-opacity":0,stroke:"none","pointer-events":"all"}),
-        line(`M${x+4*q} ${y+legendRow/2}h${20*q}`,color,{"stroke-width":desktop?Math.max(2.8,2*q):2,"stroke-dasharray":dash}),
+        line(`M${x+4*q} ${y+legendRow/2}h${20*q}`,color,{"stroke-width":log?residualWidth:desktop?Math.max(2.8,2*q):2,"stroke-dasharray":dash}),
         txt(x+29*q,y+legendRow*.72,text,{"font-size":font,"text-decoration":active?"none":"line-through"}));
       if(!active)item.setAttribute("data-legend-hidden","1");
       const toggle=()=>{active?view.hidden.add(n):view.hidden.delete(n);draw();legendItems.get(n)?.focus?.();};

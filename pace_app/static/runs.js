@@ -112,11 +112,14 @@ function openRun(root, runId, caseId, app, changed) {
     if (place.key === signature) return;
     place.key = signature;
     const focus = place.el.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+    // Polling replaces the table, not the user's horizontal reading position.
+    const scrollLeft = name === "cases" ? place.el.querySelector(".case-scroll")?.scrollLeft : null;
     const built = [build()].flat().filter(Boolean);
     place.el.hidden = !built.length;
     for (const child of place.el.children) child.dispose?.();
     place.el.replaceChildren(...built);
-    if (focus) place.el.querySelector(`[data-key="${focus}"]`)?.focus();
+    if (focus) place.el.querySelector(`[data-key="${focus}"]`)?.focus({ preventScroll: true });
+    if (scrollLeft != null) { const scroll = place.el.querySelector(".case-scroll"); if (scroll) scroll.scrollLeft = scrollLeft; }
   }
 
   async function load() {
@@ -259,8 +262,10 @@ function openRun(root, runId, caseId, app, changed) {
       const text=latest.join("\n"),follow=box.scrollTop+box.clientHeight>=box.scrollHeight-24;
       note.textContent=warning;
       if(text===last)return;
+      const top=box.scrollTop,left=box.scrollLeft;
       last=text;box.textContent=text||"Nothing has been written yet.";
-      if(follow)requestAnimationFrame(()=>{box.scrollTop=box.scrollHeight;});
+      // Keep a reader's offset, while still following the bottom when requested.
+      box.scrollLeft=left;box.scrollTop=follow?box.scrollHeight:top;
     }
     el.addEventListener("toggle",render);
     return {el,update(lines,w,source){latest=lines;warning=w||"";label.textContent=source?"Latest 25 lines · "+source:"Latest 25 lines";render();}};
@@ -341,11 +346,17 @@ function casePath(run, c, home) {
 
 function caseTable(run) {
   const columns = run.table?.columns || [];
-  return h("div", { class: "scroll" }, h("table", {}, h("caption", { class: "sr" }, "Cases in this run"),
-    h("thead", {}, h("tr", {}, h("th", {}, "Case"), columns.map((c) => h("th", { class: "num" }, c)), h("th", {}, "Status"), h("th", {}, "Progress"), h("th", {}, "Time left"), h("th", { class: "num" }, "Solved file"))),
-    h("tbody", {}, run.cases.map((c) => h("tr", {}, h("td", {}, h("a", { href: `#/runs/${run.id}/${c.case}`, "data-key": "case-" + c.case }, `Case ${c.case}`)), columns.map((_, i) => h("td", { class: "num" }, run.table.rows[c.case]?.[i] ?? "")),
-      h("td", { style: c.state === "failed" ? "color:var(--red-deep);font-weight:700" : "" }, c.label), h("td", {}, meter(c.progress, c.state)), h("td", {}, c.state === "solving" ? duration(c.minutes_left) : ""),
-      h("td", { class: "num" }, c.results.length ? size(c.results.reduce((n, f) => n + f.size, 0)) : ""))))));
+  const parameterWidths = columns.map(c => Math.max(100, Math.min(240, c.length * 8 + 24)));
+  const widths = [100, ...parameterWidths, 184, 140, 120, 120];
+  const cell = (value, props = {}) => h("td", {...props, title: String(value)}, value);
+  return h("div", { class: "scroll case-scroll", tabindex: "0", "data-key": "cases-scroll", "aria-label": "Scrollable cases table" },
+    h("table", {class: "case-table", style: `min-width:${widths.reduce((a,b)=>a+b,0)}px`},
+      h("caption", { class: "sr" }, "Cases in this run"),
+      h("colgroup", {}, widths.map((w,i)=>h("col",{style:i===widths.length-4?undefined:`width:${w}px`}))),
+      h("thead", {}, h("tr", {}, h("th", {}, "Case"), columns.map((c) => h("th", { class: "num", title:c }, c)), h("th", {}, "Status"), h("th", {}, "Progress"), h("th", {}, "Time left"), h("th", { class: "num" }, "Solved file"))),
+      h("tbody", {}, run.cases.map((c) => h("tr", {}, h("td", {}, h("a", { href: `#/runs/${run.id}/${c.case}`, "data-key": "case-" + c.case }, `Case ${c.case}`)), columns.map((_, i) => cell(run.table.rows[c.case]?.[i] ?? "", {class:"num"})),
+        cell(c.label, {style: c.state === "failed" ? "color:var(--red-deep);font-weight:700" : ""}), h("td", {}, meter(c.progress, c.state)), cell(c.state === "solving" ? duration(c.minutes_left) : ""),
+        cell(c.results.length ? size(c.results.reduce((n, f) => n + f.size, 0)) : "", {class:"num"}))))));
 }
 
 async function addOld(app) {

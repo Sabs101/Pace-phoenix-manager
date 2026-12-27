@@ -80,7 +80,7 @@
 }
 
 *, *::before, *::after { box-sizing: border-box; }
-html { color-scheme: light; scrollbar-color: var(--line) transparent; }
+html { color-scheme: light; scrollbar-color: var(--line) transparent; scrollbar-gutter: stable; }
 body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; background: var(--paper); color: var(--ink); font: 16px/1.5 var(--face); font-variant-numeric: tabular-nums; }
 [hidden] { display: none !important; }
 ::selection { background: var(--ink); color: var(--paper); }
@@ -336,11 +336,23 @@ dialog .lines { max-height: 60vh; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: .01ms !important; animation-duration: 1.6s !important; } }
 
 /* Run review: keep the engineering data front and centre. */
-.solver-work { min-width: 0; display: grid; gap: 20px; }
-.solver-log { border-top: 1px solid var(--line); padding-top: 12px; }
+/* A long unbroken solver line must never become the grid's minimum width. */
+.solver-work { min-width: 0; max-width: 100%; display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
+.solver-work > *, .solver-work .plot-viewer, .solver-work .plot-paper, .solver-work .plot-surface { min-width: 0; max-width: 100%; }
+.solver-log { min-width: 0; max-width: 100%; border-top: 1px solid var(--line); padding-top: 12px; }
+.solver-log .block-head { flex-wrap: wrap; }
+.solver-log .block-head > span, .solver-log > p { min-width: 0; overflow-wrap: anywhere; }
 .solver-log summary { font-size: 17px; font-weight: 600; cursor: pointer; padding: 6px 0; }
 .solver-log[open] summary { margin-bottom: 12px; }
-.solver-log .lines { max-height: 360px; }
+.solver-log .lines { width: 100%; max-width: 100%; min-width: 0; max-height: 360px; overflow: auto; scrollbar-gutter: stable; }
+/* Fixed column geometry keeps live status, time and file size changes from moving other cells. */
+.case-scroll { width: 100%; min-width: 0; max-width: 100%; overflow-x: auto; }
+.case-table { table-layout: fixed; }
+.case-table th, .case-table td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.case-table td .meter { width: 100%; }
+.numbers { table-layout: fixed; }
+.numbers th:last-child { width: 38%; }
+.numbers td { overflow-wrap: anywhere; }
 .plot-paper { border: 1px solid #cbd2da; background: white; color: #222d39; overflow: hidden; }
 .plot-surface { background: white; overflow: hidden; }
 .plot-surface svg { width: 100%; height: auto; touch-action: pan-y; }
@@ -376,6 +388,7 @@ dialog .lines { max-height: 60vh; }
 .chart-legend-item:focus-visible rect { stroke: #176d88; stroke-width: 2; }
 .chart-values { margin-top: 5px; font-size: 12px; color: var(--ink-2); }
 .chart-values summary { cursor: pointer; }
-.chart-readings { display:flex; flex-wrap:wrap; gap:4px 14px; padding:6px 0; }
+.chart-readings { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr)); gap:4px 14px; padding:6px 0; }
+.chart-reading { min-width:0; overflow-wrap:anywhere; }
 .chart-reading-value { font-family:var(--mono); }
-.chart-iteration { flex-basis:100%; }
+.chart-iteration { grid-column:1 / -1; }

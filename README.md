@@ -1,4 +1,4 @@
-# Pace Manager v1.0.5
+# Pace Manager v1.0.6
 
 **STAR-CCM+ simulation management for Georgia Tech's PACE Phoenix cluster**
 
@@ -77,4 +77,3 @@ Pace Manager runs locally and communicates with Phoenix over SSH/SFTP. Computati
 | Numerical data processing | pandas, NumPy |
 
 The application source is in [pace_app](pace_app/), simulation macros and scripts in [rbv_scripts](rbv_scripts/) and [pace_app/macros](pace_app/macros/), and development tests in [tests](tests/).
-
