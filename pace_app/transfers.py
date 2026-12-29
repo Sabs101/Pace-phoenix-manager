@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 
 from .cluster import PaceError
-from . import plot_files
+from . import results
 
 BLOCK = 1024 * 1024
 PREFETCH_REQUESTS = 24
@@ -123,7 +123,7 @@ def reserve_destination(parent, title, identity, claims):
 
 
 def local_plot_name(name):
-    info = plot_files.describe(name)
+    info = results.describe(name)
     folders = [f"{c['parameter']}_{c['value']}" for c in info["condition"]]
     return "/".join(["plots", *folders, safe_name(info["short"])])
 
@@ -148,7 +148,7 @@ def wanted_files(sftp, folder, cases, include):
                     or "/" in name or "\\" in name):
                 continue
             kind = next((k for k, pattern in matches if pattern.fullmatch(name)), None)
-            if not kind or (kind == "plots" and not plot_files.valid_name(name)):
+            if not kind or (kind == "plots" and not results.valid_name(name)):
                 continue
             relative = local_plot_name(name) if kind == "plots" else safe_name(name)
             if kind in ("numbers", "logs"):
@@ -214,7 +214,7 @@ class Transfer:
             self._check_cancel()
             if self.destination_stamp is not None and not destination_matches(self.destination, self.destination_stamp):
                 raise PaceError("The download folder has moved or changed", "Start a new save to a folder you choose.", code="changed")
-            with self.cluster.sftp(timeout=30) as sftp:
+            with self.cluster.sftp(timeout=30, fresh=True) as sftp:
                 with self._lock:
                     self._channel = sftp.get_channel()
                     self._check_cancel()
@@ -246,7 +246,7 @@ class Transfer:
     def _identity(self, sftp, remote, size):
         a = sftp.stat(remote)
         if a.st_size != size:
-            raise PaceError("The file on PACE changed", "Start a new save to pick up the updated file.", code="changed")
+            raise PaceError("The file on PACE changed", "Start a new save to download the current file.", code="changed")
         return {"host": self.cluster.host, "user": self.cluster.username,
                 "port": self.cluster.port, "remote": remote, "size": size, "mtime": a.st_mtime}
 
@@ -335,7 +335,7 @@ class Transfer:
                     if now - self._samples[-1][0] > 0.5:
                         self._samples = (self._samples + [(now, self._fresh)])[-20:]
         if self._identity(sftp, remote, size) != identity or part.stat().st_size != size:
-            raise PaceError("The file on PACE changed", "Start a new save to pick up the updated file.", code="changed")
+            raise PaceError("The file on PACE changed", "Start a new save to download the current file.", code="changed")
         with self._lock:
             self._check_cancel()
             os.replace(part, target)

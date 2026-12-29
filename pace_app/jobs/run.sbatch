@@ -19,6 +19,11 @@ echo "PACE_ATTEMPT job=${SLURM_JOB_ID:-unknown} restart=${SLURM_RESTART_COUNT:-0
 # If the job is stopped early, recover.sbatch submits it again and it carries on
 # from case<N>_checkpoint.sim.
 
+# PaceCase.java uses these to save just before the job can be interrupted or runs out of time.
+export PACE_STARTED=$(date +%s) PACE_ENDS=0
+limit=$(squeue -h -j "${SLURM_JOB_ID:-0}" -o %e 2>/dev/null | head -n 1) || limit=""
+[ -z "$limit" ] || PACE_ENDS=$(date -d "$limit" +%s 2>/dev/null || echo 0)
+
 ROOT=${SLURM_SUBMIT_DIR}
 ID=${SLURM_ARRAY_TASK_ID}
 cd "${ROOT}/case_${ID}" || { echo "ERROR: case folder missing: ${ROOT}/case_${ID}"; exit 1; }
@@ -49,6 +54,32 @@ fi
 # Carry on from the last checkpoint if there is one, otherwise start from the uploaded sim.
 if [ -s "case${ID}_checkpoint.sim" ]; then
   SIM="case${ID}_checkpoint.sim"
+  # Native run() is blocking. For this opt-in mode, prefer STAR's own autosaves
+  # over Pace's pre-solve checkpoint. Do not touch other workflows or delete saves.
+  if grep -qx 'use_file_stopping=true' pace_case.properties 2>/dev/null; then
+    autosaves=$(for f in *@*.sim; do
+      [[ -f "$f" && -s "$f" && ! "$f" -ot "$SIM" ]] || continue
+      it=${f%.sim}; it=${it##*@}
+      [[ "$it" =~ ^[0-9]{1,10}$ ]] || continue
+      printf '%s %s %s\n' "$((10#$it))" "$(stat -c %Y -- "$f")" "$f"
+    done | LC_ALL=C sort -k1,1nr -k2,2nr)
+    if [ -n "$autosaves" ]; then
+      read -r it _ newest <<< "$(printf '%s\n' "$autosaves" | sed -n '1p')"
+      read -r prev_it _ previous <<< "$(printf '%s\n' "$autosaves" | sed -n '2p')"
+      # Match the staged workflow's incomplete-save heuristic. The mesh-only
+      # baseline is the fallback when no plausible native checkpoint is visible.
+      reference=${previous:-$SIM}
+      if [ "$(stat -c %s -- "$newest")" -lt "$(( $(stat -c %s -- "$reference") * 9 / 10 ))" ] ||
+         [ "$(stat -c %s -- "$newest")" -lt "$(( $(stat -c %s -- "$SIM") * 9 / 10 ))" ]; then
+        echo "WARNING: newest STAR autosave looks incomplete: $newest"
+        if [ -n "$previous" ] && [ "$(stat -c %s -- "$previous")" -ge "$(( $(stat -c %s -- "$SIM") * 9 / 10 ))" ]; then
+          SIM=$previous
+        fi
+      else
+        SIM=$newest
+      fi
+    fi
+  fi
   touch pace_resume.flag
   echo "Resuming from ${SIM}"
 else

@@ -1,79 +1,61 @@
-# Pace Manager v1.0.6
+# Pace Manager
 
-**STAR-CCM+ simulation management for Georgia Tech's PACE Phoenix cluster**
+Local interface for submitting and monitoring STAR-CCM+ jobs on Georgia Tech PACE Phoenix.
 
-Pace Manager is a desktop-launched, browser-based application that simplifies computational fluid dynamics (CFD) workflows on a high-performance computing (HPC) cluster. It provides a single interface for configuring simulations, generating Slurm jobs, monitoring convergence, managing files, and downloading results.
+## Requirements
 
-Developed for **GT Supersonics** to streamline aerodynamic simulation campaigns and reduce repetitive command-line work.
+- Georgia Tech PACE account with Phoenix and STAR-CCM+ access
+- Campus network or Georgia Tech VPN
+- Python 3.10 or newer (unless Python is already available in the environment)
 
-## Key capabilities
+## Run
 
-- **Automated HPC submission** — Generate STAR-CCM+ macros, parameter files, Slurm scripts, and job arrays from configurable simulation settings.
-- **Parallel execution** — Allocate nodes, cores, memory, and walltime; control how many sweep cases run concurrently.
-- **Live convergence monitoring** — View residuals and individual force and moment histories, solver logs, and case progress. Export charts as PNG or CSV.
-- **Checkpoint-aware recovery** — Stop and restart supported simulations from available checkpoints, including resource adjustments for eligible jobs.
-- **Results management** — Browse remote files, view native STAR-CCM+ plots, export report data, and resume interrupted downloads.
-- **Reusable configurations** — Save team presets and import parameter tables from CSV or spreadsheet data.
+**Windows:** launch `Pace.exe` or `Start Pace.vbs`.
 
-## Simulation workflows
-
-| Workflow | Purpose |
-| --- | --- |
-| Single run | Mesh and solve an individual simulation. |
-| Parameter sweep | Run independent cases across a table of scalar parameter values. |
-| Staged parameter sweep | Change a parameter through successive stages within a solution and collect stage-level reports. |
-| Sideslip continuation | Advance a solution through successive sideslip angles. |
-| Mesh only | Generate and save the mesh without solving. |
-
-## Getting started
-
-### Requirements
-
-- Python 3.10 or newer
-- A Georgia Tech PACE account with access to Phoenix and STAR-CCM+
-- Campus network or the Georgia Tech VPN (GlobalProtect)
-
-### Installation
-
-1. Download this repository using **Code → Download ZIP** and extract it.
-2. Launch **Pace.exe** on 64-bit Windows. Keep the extracted application folder together.
-3. If prompted, install the required Python packages. Alternatively, run the following from the project directory:
+**From Python:**
 
 ```bash
 python -m pip install -r requirements.txt
 python pace.py
 ```
 
-On macOS or Linux, use `python3` instead of `python` if required. The Windows executable is a launcher, not a bundled Python installation; `Start Pace.vbs` and the direct Python command are alternatives.
+Use `python3` instead of `python` where required.
 
-### Running a simulation
+**Practice mode:** run `python pace.py --practice`. It rehearses everything on a pretend PACE in a folder on your computer. Any username and password work, nothing is sent anywhere, and a run takes about two minutes. The solver numbers are invented. Put `diverge`, `drift` or `fail` in a run's name to rehearse those problems.
 
-1. **Connect** to Phoenix using your GT credentials.
-2. **Configure** a run by selecting a STAR-CCM+ `.sim` file, simulation workflow, parameters, and compute resources.
-3. **Submit** the job to Slurm and monitor it from the Runs page.
-4. **Review** convergence histories, solver logs, and available STAR-CCM+ results.
-5. **Download** plots, report data, logs, or solved simulations to your computer.
+**Tests:** `python -m unittest discover tests`
 
-Jobs continue running on Phoenix when you close the application. Passwords are not stored.
+## Submit a run
 
-## HPC and simulation notes
+1. Connect to Phoenix with your Georgia Tech credentials.
+2. Select the `.sim` file and run type.
+3. Set parameters and compute resources.
+4. Review the checks and submit the job.
+5. Monitor the run and download available results from the Runs page.
 
-- The free `embers` queue may preempt jobs. The paid `inferno` queue charges the selected allocation and requires confirmation.
-- Recovery requires a usable checkpoint. Enable STAR-CCM+ Auto Save in staged simulation templates.
-- Parameter names and units must match the simulation's global parameters. Stage changes must not require remeshing.
-- Team-specific RBV Landing and Cruise configurations are available in [examples/presets](examples/presets/). Copy the desired JSON file into [presets](presets/) before selecting it in the application. Verify the settings and matching simulation template before submission.
-- Download folders from previous releases are preserved; unverified older partial downloads are not automatically reused.
+Jobs run on Phoenix and continue after the local application is closed. Login credentials are not stored.
 
-## Architecture
+## Team presets
 
-Pace Manager runs locally and communicates with Phoenix over SSH/SFTP. Computational workloads execute remotely through Slurm and STAR-CCM+.
+- Import script packages with **Import scripts ZIP** or **Import script folder**.
+- Review the imported settings before saving the preset.
+- Create a custom Java macro from either built-in preset. Selected macros run on PACE after meshing and before solving.
+- Custom presets can be added and removed. The two built-in presets cannot be deleted.
+- Presets are stored as JSON files in the application's `presets/` folder. Keep this folder writable when adding or editing presets.
 
-| Component | Technology |
-| --- | --- |
-| Local web application | Python, Starlette, Uvicorn |
-| Interface and visualization | JavaScript, HTML, CSS, SVG |
-| Remote execution and transfers | Paramiko, SSH/SFTP, Slurm |
-| Simulation automation | STAR-CCM+ Java macros, Bash |
-| Numerical data processing | pandas, NumPy |
+## Checking results
 
-The application source is in [pace_app](pace_app/), simulation macros and scripts in [rbv_scripts](rbv_scripts/) and [pace_app/macros](pace_app/macros/), and development tests in [tests](tests/).
+- **Finished with invalid results** means a report came out as NaN or infinity. Don't use that case.
+- **May not be converged** means a force or moment was still changing at the end: its average moved more than 1%, or it swung by more than 5%, over the last part of the run. The same check is in the `convergence` column of the results table. It is a prompt to look at the plot, not proof either way. The limits are at the top of `pace_app/convergence.py`.
+- Live plot colors are listed at the top of the plot section in `pace_app/static/drawing.js`.
+
+## Notes
+
+- **Interruptions on `embers`:** PACE can stop a free job any time after its first hour, and always at its time limit. A small helper job per case notices and sends the case back in to carry on from its newest save. A case is given up only after 10 tries in a row without a new save. On the paid queue it is resubmitted at most twice.
+- Single runs and parameter sweeps save just before the one-hour mark, just before the time limit, and every 5 to 30 minutes in between. Staged runs, and runs that use the file's stopping criteria, rely on Auto Save in the `.sim`, so turn it on.
+- "Cases at once" also covers recovered cases in runs submitted with this version or later. A recovered case may wait for a running one to end.
+
+- The free `embers` queue may preempt jobs. Use the paid queue only when appropriate for the project allocation.
+- Recovery requires a usable STAR-CCM+ checkpoint. Enable Auto Save in the simulation when checkpoint recovery is needed.
+- Parameter names and units must match the global parameters in the selected `.sim` file.
+- Shell and support files are carried with the preset but are not executed automatically. Select the matching `.sim` file when creating the run.

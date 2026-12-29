@@ -1,0 +1,35 @@
+{
+  "name": "RBV Cruise",
+  "description": "245.872 m/s, fixed CSV alpha/beta, STAR stopping criteria in the matching .sim; no staged AoA or QCR override. 2 h embers.",
+  "spec": {
+    "kind": "sweep",
+    "hours": 2,
+    "memory": 7500,
+    "nodes": 1,
+    "cores": 24,
+    "at_once": 8,
+    "queue": "embers",
+    "module": "starccmplus/20.02",
+    "columns": [
+      "alpha",
+      "density",
+      "dynamicViscosity",
+      "airSpeed",
+      "speedOfSound",
+      "beta"
+    ],
+    "rows": [
+      [
+        "0",
+        "1.121",
+        "1.76E-05",
+        "245.872",
+        "336.8",
+        "0"
+      ]
+    ],
+    "mesh": true,
+    "use_file_stopping": true,
+    "cfl": "file"
+  }
+}

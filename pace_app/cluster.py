@@ -61,6 +61,7 @@ class Cluster:
         self.known_hosts = Path(known_hosts or Path.home() / ".pace-app" / "known_hosts")
         self.client = None
         self.scratch = ""
+        self._idle, self._idle_lock = [], threading.Lock()      # file channels ready to be used again
 
     # ---- signing in -------------------------------------------------------
     def check_reachable(self, seconds=6):
@@ -125,6 +126,8 @@ class Cluster:
         return bool(t and t.is_active())
 
     def close(self):
+        with self._idle_lock:
+            self._idle.clear()
         if self.client:
             self.client.close()
         self.client = None
@@ -160,6 +163,11 @@ class Cluster:
                     raise PaceError("PACE is taking too long to answer", "Try again in a minute.", code="timeout")
                 if idle:
                     time.sleep(0.02)
+            # The last output and the exit status can arrive together, after the reads above.
+            while channel.recv_ready():
+                out.extend(channel.recv(65536))
+            while channel.recv_stderr_ready():
+                err.extend(channel.recv_stderr(65536))
             status = channel.recv_exit_status()
         finally:
             channel.close()
@@ -185,19 +193,41 @@ class Cluster:
 
     # ---- files ------------------------------------------------------------
     @contextlib.contextmanager
-    def sftp(self, timeout=60):
-        channel = self._transport().open_session(timeout=15)
-        channel.settimeout(timeout)
-        try:
-            _close_if_stuck(channel, lambda: channel.invoke_subsystem("sftp"))
-            client = paramiko.SFTPClient(channel)
-        except Exception:
-            channel.close()
-            raise
+    def sftp(self, timeout=60, fresh=False):
+        """A file channel. Short reads share a few open channels, because opening one costs several
+        round trips and a new process on PACE. fresh=True is for streams that may be cut off part way."""
+        transport, client = self._transport(), None
+        while not fresh and client is None:
+            with self._idle_lock:
+                if not self._idle:
+                    break
+                owner, client = self._idle.pop()
+            if owner is not transport or client.get_channel().closed:
+                client.close()
+                client = None
+        if client is None:
+            channel = transport.open_session(timeout=15)
+            try:
+                _close_if_stuck(channel, lambda: channel.invoke_subsystem("sftp"))
+                client = paramiko.SFTPClient(channel)
+            except Exception:
+                channel.close()
+                raise
+        client.get_channel().settimeout(timeout)
+        reusable = False
         try:
             yield client
+            reusable = not fresh
+        except (PaceError, FileNotFoundError):                   # an ordinary answer; the channel is fine
+            reusable = not fresh
+            raise
         finally:
-            client.close()
+            with self._idle_lock:
+                keep = reusable and self.client is not None and len(self._idle) < 3 and not client.get_channel().closed
+                if keep:
+                    self._idle.append((transport, client))
+            if not keep:
+                client.close()
 
     def path(self, relative=""):
         """A path inside the person's scratch folder. Anything that climbs out of it is refused."""

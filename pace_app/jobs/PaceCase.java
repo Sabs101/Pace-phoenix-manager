@@ -5,8 +5,8 @@
 // file is edited per run. Every file it reads or writes is in the case folder.
 //
 // Interruptions: the free queue can stop a job at any time, so the case is saved
-// to <case>_checkpoint.sim after meshing and every checkpoint_minutes while
-// solving. The job script reopens that file and creates pace_resume.flag, and
+// to <case>_checkpoint.sim after meshing and at well chosen moments while
+// solving (see saveDue). The job script reopens that file and creates pace_resume.flag, and
 // this macro then carries on from the iteration the checkpoint holds.
 package macro;
 
@@ -15,12 +15,15 @@ import java.util.*;
 
 import star.base.neo.*;
 import star.common.*;
+import star.meshing.*;
 
 public class PaceCase extends StarMacro {
 
   private Simulation sim;
   private File dir;
   private String name;
+  private long lastSave = 0;             // when the last checkpoint finished
+  private long saveMillis = 60000L;      // how long it took; a guess until the first one
 
   public void execute() {
     sim = getActiveSimulation();
@@ -28,6 +31,7 @@ public class PaceCase extends StarMacro {
     name = dir.getName().replace("_", "");          // case_0 -> case0
     Properties cfg = load("pace_case.properties");
     boolean resumed = new File(dir, "pace_resume.flag").exists();
+    boolean fileStopping = yes(cfg, "use_file_stopping");
 
     if (resumed) {
       sim.println("[pace] resuming from the last checkpoint");
@@ -43,20 +47,41 @@ public class PaceCase extends StarMacro {
       }
       if (yes(cfg, "mesh")) {
         stage("meshing");
-        play("mesh.java");
-        checkpoint();
+        if (fileStopping) {
+          // The team's mesh macro does exactly this; call it directly so failures propagate.
+          sim.get(MeshPipelineController.class).generateVolumeMesh();
+        } else {
+          play("mesh.java");
+        }
       }
     }
 
-    if (number(cfg, "iterations") == 0) {             // mesh only: save it and stop
+    if (!fileStopping && number(cfg, "iterations") == 0) {             // mesh only: save it and stop
       stage("saving");
       saveAs(new File(dir, name + "_meshed.sim"));
       finish();
       return;
     }
-    if (yes(cfg, "solver_controls")) play("SolverControls.java");
+    if (yes(cfg, "solver_controls") && (!fileStopping || !resumed)) play("SolverControls.java");
+    if (!resumed) playCustomMacros(cfg);
+    // Save after custom setup so a resumed job keeps the solver settings it applied.
+    if (!resumed && (fileStopping || yes(cfg, "mesh") || yes(cfg, "solver_controls")
+        || !cfg.getProperty("custom_macros", "").trim().isEmpty())) checkpoint();
 
-    solve(number(cfg, "iterations"), number(cfg, "chunk"), number(cfg, "checkpoint_minutes"), resumed);
+    if (fileStopping) {
+      // Same solver call as the team cruise script: no artificial iteration
+      // count or changes to the saved stopping criteria, alpha or turbulence model.
+      // STAR Auto Save, if enabled in the .sim, supplies later solver checkpoints.
+      stage("solving");
+      sim.println("[pace] using simulation stopping criteria");
+      sim.getSimulationIterator().run();
+      if (currentIteration() == 0) {
+        throw new RuntimeException("[pace] the solver did not advance; check the simulation stopping criteria and solver log");
+      }
+      sim.println("[pace] native solver run returned at iteration " + currentIteration());
+    } else {
+      solve(number(cfg, "iterations"), number(cfg, "chunk"), number(cfg, "interruption_minutes"), resumed);
+    }
 
     // The solved sim is the one expensive thing that must not be lost: save it first.
     stage("saving");
@@ -70,9 +95,10 @@ public class PaceCase extends StarMacro {
   }
 
   private void finish() {
-    new File(dir, name + "_checkpoint.sim").delete();   // the saved result replaces it
     stage("finished");
     write("case_finished.flag", "finished\n");
+    // Only once the marker exists: a job killed between the two must still be able to resume.
+    new File(dir, name + "_checkpoint.sim").delete();   // the saved result replaces it
     sim.println("[pace] case finished");
   }
 
@@ -93,10 +119,11 @@ public class PaceCase extends StarMacro {
     }
   }
 
-  private void solve(int wanted, int chunk, int minutes, boolean resumed) {
+  private void solve(int wanted, int chunk, int interruptionMinutes, boolean resumed) {
     int done = currentIteration();
     int first = done;
-    if (resumed) {
+    // A job stopped right after the pre-solve checkpoint has no start file yet: it starts counting here.
+    if (resumed && new File(dir, "pace_start.properties").isFile()) {
       Properties p = load("pace_start.properties");
       first = Integer.parseInt(p.getProperty("first", "0").trim());
     } else {
@@ -115,9 +142,11 @@ public class PaceCase extends StarMacro {
 
     stage("solving\nfrom=" + (done - first));         // the app times the run from here
     report(done - first, wanted);
-    long lastSave = System.currentTimeMillis();
+    lastSave = System.currentTimeMillis();
     while (done < last) {
+      long before = System.currentTimeMillis();
       sim.getSimulationIterator().step(Math.min(chunk, last - done));
+      long chunkMillis = System.currentTimeMillis() - before;
       int now = currentIteration();
       if (now <= done) {
         throw new RuntimeException("[pace] the solver did not advance at iteration " + done
@@ -125,10 +154,33 @@ public class PaceCase extends StarMacro {
       }
       done = now;
       report(done - first, wanted);
-      if (done < last && System.currentTimeMillis() - lastSave >= minutes * 60000L) {
-        checkpoint();
-        lastSave = System.currentTimeMillis();
-      }
+      if (done < last && saveDue(chunkMillis, interruptionMinutes)) checkpoint();
+    }
+  }
+
+  /**
+   * Saving costs solver time; not saving costs lost work. Save:
+   *  - just before the first hour is up, because PACE never interrupts a free job before then;
+   *  - just before the job's time limit;
+   *  - otherwise every sqrt(2 x time to save x typical time between interruptions), the interval
+   *    that loses the least on average (Young's formula), kept between 5 and 30 minutes.
+   */
+  private boolean saveDue(long chunkMillis, int interruptionMinutes) {
+    long now = System.currentTimeMillis(), started = seconds("PACE_STARTED"), ends = seconds("PACE_ENDS");
+    long margin = 2 * saveMillis + 2 * chunkMillis + 60000L;      // room to finish the save in time
+    long hour = started + 3600000L;
+    if (started > 0 && now < hour && now >= hour - margin && lastSave < hour - margin) return true;
+    if (ends > 0 && now >= ends - margin && lastSave < ends - margin) return true;
+    double best = Math.sqrt(2.0 * saveMillis * interruptionMinutes * 60000.0);
+    return now - lastSave >= Math.max(300000.0, Math.min(1800000.0, best));
+  }
+
+  /** A clock time from the job script in milliseconds, or 0 if it isn't known. */
+  private static long seconds(String name) {
+    try {
+      return Long.parseLong(System.getenv(name).trim()) * 1000L;
+    } catch (RuntimeException ex) {
+      return 0;
     }
   }
 
@@ -141,8 +193,11 @@ public class PaceCase extends StarMacro {
   }
 
   private void checkpoint() {
+    long before = System.currentTimeMillis();
     saveAs(new File(dir, name + "_checkpoint.sim"));
-    sim.println("[pace] checkpoint saved");
+    lastSave = System.currentTimeMillis();
+    saveMillis = Math.max(1000L, lastSave - before);
+    sim.println("[pace] checkpoint saved in " + saveMillis / 1000 + " s");
   }
 
   /** Saves under a temporary name, then renames, so a killed job never leaves half a file. */
@@ -161,6 +216,18 @@ public class PaceCase extends StarMacro {
 
   private void play(String macro) {
     new StarScript(getActiveRootObject(), new File(resolvePath(macro))).play();
+  }
+
+  private void playCustomMacros(Properties cfg) {
+    String selected = cfg.getProperty("custom_macros", "").trim();
+    if (selected.isEmpty()) return;
+    for (String macro : selected.split(",")) {
+      macro = macro.trim();
+      if (!macro.matches("team_scripts/[A-Za-z0-9_./-]+\\.java"))
+        throw new RuntimeException("[pace] invalid custom macro path: " + macro);
+      sim.println("[pace] running custom macro " + macro);
+      play(macro);
+    }
   }
 
   /** Steps after the save: log a failure and carry on, the result is already safe. */

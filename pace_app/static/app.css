@@ -1,4 +1,12 @@
-@import url("/static/fonts/hanken-grotesk.css");
+/* Hanken Grotesk and Noto Sans are kept here so the app works without the internet. */
+@font-face {
+  font-family: "Hanken Grotesk"; font-style: normal; font-weight: 400 700; font-display: swap;
+  src: url("/static/fonts/hanken-grotesk-latin.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Pace Plot"; font-style: normal; font-weight: 400; font-display: swap;
+  src: url("/static/fonts/noto-sans-latin.woff2") format("woff2");
+}
 
 /* Team colors go here. Red is the live path and the main action; blue brings files home. */
 :root {
@@ -356,7 +364,9 @@ dialog .lines { max-height: 60vh; }
 .plot-paper { border: 1px solid #cbd2da; background: white; color: #222d39; overflow: hidden; }
 .plot-surface { background: white; overflow: hidden; }
 .plot-surface svg { width: 100%; height: auto; touch-action: pan-y; }
-.plot-surface svg text { font-family: Arial, sans-serif; }
+.points { width: auto; border-collapse: collapse; }
+.points th, .points td { padding: 9px 22px 9px 0; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--line); }
+.points th { font-size: 14px; color: var(--ink-2); }
 .plot-tools, .plot-selects { display:flex; flex-wrap:wrap; align-items:center; gap: 6px 10px; }
 .plot-tools { margin-bottom: 8px; }
 .plot-tools .plot-button, .plot-actions button, .plot-selects select { min-height: 32px; font-size: 14px; padding: 5px 10px; width: auto; max-width:100%; }

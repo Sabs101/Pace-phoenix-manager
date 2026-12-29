@@ -1,6 +1,6 @@
 {
-  "name": "RBV landing",
-  "description": "Team landing settings: 20.1168 m/s; 10°, 15°, 20° staged AoA, 3,000 iterations per case. Choose the matching .sim.",
+  "name": "RBV Landing",
+  "description": "20.1168 m/s; 10\u00b0 Linear 1000, 15\u00b0 Linear 500, 20\u00b0 Linear 500, 20\u00b0 QCR 1000. 3000 total. 7 h embers.",
   "spec": {
     "kind": "rbv",
     "hours": 7,
@@ -43,9 +43,15 @@
       ],
       [
         20.0,
-        1500,
+        500,
+        false
+      ],
+      [
+        20.0,
+        1000,
         true
       ]
-    ]
+    ],
+    "cfl": "file"
   }
 }

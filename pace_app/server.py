@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -26,11 +27,14 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import engine, failures, runs, transfers, plot_files
+from . import engine, preset_import, results, runs, transfers
 from .cluster import DEFAULT_HOST, Cluster, PaceError, exists, read_text
 
 HERE = Path(__file__).resolve().parent
 PRESETS = HERE.parent / "presets"
+DEFAULT_PRESETS = ("first-simulation", "angle-sweep")
+DEFAULT_PRESET_NAMES = {"first simulation", "parameter sweep"}
+PRESET_LOCK = threading.RLock()
 COOKIE = "pace_session"
 mimetypes.add_type("text/javascript", ".js")      # some Windows setups call these plain text, and browsers then refuse them
 
@@ -42,6 +46,8 @@ class Session:
         self.cluster = None
         self.transfers = {}
         self.logs = {}                      # (run, case) -> parsed solver log, so only new lines are read
+        self.plots = {}                     # (run, case) -> (history, version, plot data), rebuilt only when the log grows
+        self.trends = {}                    # solver log -> convergence, for the results table
         self.status = {}                    # run id or "" -> (time, data)
         self.lock = threading.Lock()
 
@@ -52,9 +58,9 @@ class Session:
 
 
 class App:
-    def __init__(self, data_dir=None, practice_port=None):
+    def __init__(self, data_dir=None, practice=False):
         self.data = Path(data_dir or Path.home() / ".pace-app")
-        self.practice = practice_port
+        self.practice = practice
         self.key = secrets.token_urlsafe(32)
         self.sessions = {}
         self.last_seen = time.monotonic()
@@ -188,7 +194,8 @@ def _cluster(app, body):
     if not re.fullmatch(r"[A-Za-z0-9.-]+", host):
         raise PaceError("That server name isn't valid", code="field", detail="host")
     if app.practice:
-        return Cluster(body.get("username") or "student", "127.0.0.1", app.practice, app.data / "known_hosts_practice")
+        from .practice import PracticeCluster
+        return PracticeCluster(body.get("username"), app.data / "practice")
     return Cluster(body.get("username", ""), host, known_hosts=app.data / "known_hosts")
 
 
@@ -207,7 +214,7 @@ def connect(app, s, request, body):
         cluster.forget_identity()
     cluster.connect(password)
     old, s.cluster = s.cluster, cluster
-    s.logs.clear(), s.status.clear()
+    s.logs.clear(), s.plots.clear(), s.trends.clear(), s.status.clear()
     if old:
         old.close()
     saved = app.settings()
@@ -225,7 +232,7 @@ def disconnect(app, s, request, body):
         if s.cluster:
             s.cluster.close()
         s.cluster = None
-        s.logs.clear(), s.status.clear()
+        s.logs.clear(), s.plots.clear(), s.trends.clear(), s.status.clear()
 
 
 def save_settings(app, s, request, body):
@@ -295,23 +302,27 @@ def get_case(app, s, request, body):
         raise PaceError("That case doesn't exist", code="missing")
     cluster = s.need()
     folder = cluster.path(f"{runs.RUNS}/{run_id}/case_{number}")
-    out = {"case": case, "plots": None, "native_plots": [], "lines": [], "source": "", "failure": None, "reports": {}, "warning": "", "ignored": []}
+    out = {"case": case, "plots": None, "native_plots": [], "lines": [], "source": "", "failure": None, "reports": {}, "points": None, "health": None, "warning": "", "ignored": []}
     with cluster.sftp() as sftp:
         try:
             entries = sftp.listdir_attr(folder)
         except IOError:
             return out
-        out["native_plots"] = plot_files.native_plots(entries)
+        out["native_plots"] = results.native_plots(entries)
         logs = [a for a in entries if re.fullmatch(r"starccm_.*\.log", a.filename)]
         job = case.get("job") or {}
-        slurm_name, slurm_text, solver_name = failures.current_attempt(
+        slurm_name, slurm_text, solver_name = results.current_attempt(
             entries, job.get("id", ""), lambda name: read_text(sftp, f"{folder}/{name}", 60_000))
         if logs:
             history = engine.update_case_history(sftp, folder, logs, s.logs.get((run_id, number)))
             s.logs[(run_id, number)] = history
             while len(s.logs) > 30:
                 s.logs.pop(next(iter(s.logs)))
-            out["plots"] = plot_data(history["df"])
+            version, drawn = _drawn(s, (run_id, number), history)
+            out["plots"] = dict(drawn, version=version) if drawn else None
+            if run["kind"] != "continuation":                   # that macro checks each angle itself
+                out["health"] = results.judge(history["df"], (run.get("spec") or {}).get("stages") if run["kind"] == "rbv" else None,
+                                                  finished=case["state"] == "finished")
             out["lines"], out["source"] = history["tail"].splitlines()[-25:], history["name"]
             if history.get("waiting_for_rows"):
                 out["warning"] = "The latest attempt has not logged any valid iteration rows yet. The plots show previous-attempt data."
@@ -335,16 +346,33 @@ def get_case(app, s, request, body):
             out["ignored"] = list(dict.fromkeys(ignored))
         if any(a.filename == "reports.out" for a in entries):
             out["reports"] = engine.parse_reports(read_text(sftp, f"{folder}/reports.out"))
+        if any(a.filename == "beta_results.csv" for a in entries):
+            out["points"] = engine.parse_points(read_text(sftp, f"{folder}/beta_results.csv"), run.get("spec") or {})
         if case["state"] == "failed":
             current_solver = read_text(sftp, f"{folder}/{solver_name}", 400_000) if solver_name else ""
-            report = failures.explain(current_solver, job.get("state", ""), slurm_log=slurm_text)
+            report = results.explain(current_solver, job.get("state", ""), slurm_log=slurm_text)
             out["failure"] = report
             if slurm_name and (not solver_name or (report["line"] and report["line"] in slurm_text)):
                 out["lines"], out["source"] = slurm_text.splitlines()[-25:], slurm_name
                 report["source"] = slurm_name
             elif solver_name:
                 report["source"] = solver_name
+    if out["plots"] and request.query_params.get("have") == out["plots"]["version"]:
+        # The page already holds these curves; don't send, parse and compare them all again.
+        out["plots"] = {k: v for k, v in out["plots"].items() if k in ("version", "previous_attempt")}
+        out["plots"]["same"] = True
     return out
+
+
+def _drawn(s, key, history):
+    """(version, curves) for a case, worked out again only when its log has new rows."""
+    old = s.plots.get(key)
+    if old and old[0] is history["df"]:
+        return old[1], old[2]
+    s.plots[key] = (history["df"], secrets.token_hex(6), plot_data(history["df"]))
+    while len(s.plots) > 30:
+        s.plots.pop(next(iter(s.plots)))
+    return s.plots[key][1:]
 
 
 def get_plot(app, s, request, body):
@@ -352,14 +380,14 @@ def get_plot(app, s, request, body):
     run_id, number = request.path_params["run"], request.path_params["case"]
     run = _one(s, run_id)
     name = request.query_params.get("name", "")
-    if not any(c["case"] == number for c in run["cases"]) or not plot_files.valid_name(name):
+    if not any(c["case"] == number for c in run["cases"]) or not results.valid_name(name):
         raise PaceError("That plot doesn't exist", code="missing")
     cluster = s.need()
     path = cluster.path(f"{runs.RUNS}/{run_id}/case_{number}") + "/" + name
     with cluster.sftp() as sftp:
         try:
             attr = sftp.lstat(path)
-            if not stat.S_ISREG(attr.st_mode) or not 0 < attr.st_size <= plot_files.PNG_LIMIT:
+            if not stat.S_ISREG(attr.st_mode) or not 0 < attr.st_size <= results.PNG_LIMIT:
                 raise PaceError("That image isn't available for preview", code="missing")
             with sftp.open(path, "rb") as f:
                 data = f.read(attr.st_size + 1)
@@ -418,12 +446,12 @@ def get_log(app, s, request, body):
         wanted = request.query_params.get("name")
         if not wanted:
             job = case.get("job") or {}
-            slurm_name, slurm_text, solver_name = failures.current_attempt(
+            slurm_name, slurm_text, solver_name = results.current_attempt(
                 names, job.get("id", ""), lambda name: read_text(sftp, f"{folder}/{name}", 60_000))
             wanted = solver_name or slurm_name
             if case["state"] == "failed" and slurm_name and solver_name:
                 solver_text = read_text(sftp, f"{folder}/{solver_name}", 400_000)
-                report = failures.explain(solver_text, job.get("state", ""), slurm_log=slurm_text)
+                report = results.explain(solver_text, job.get("state", ""), slurm_log=slurm_text)
                 if report["line"] and report["line"] in slurm_text:
                     wanted = slurm_name
             # Permit older files to be inspected if a new job has not written
@@ -530,6 +558,21 @@ def stage_results(sftp, folder, spec, case, base):
     return rows
 
 
+def _trend(s, sftp, folder, case, stages):
+    """Were the forces still moving when a finished case ended? Reads only the end of its last log."""
+    if case["state"] != "finished":
+        return ""
+    logs = [a for a in sftp.listdir_attr(folder) if re.fullmatch(r"starccm_.*\.log", a.filename)]
+    if not logs:
+        return ""
+    last = max(logs, key=lambda a: a.st_mtime)
+    key = (folder, last.filename, last.st_size, last.st_mtime)
+    if key not in s.trends:
+        tail = engine.parse_residual_log(read_text(sftp, f"{folder}/{last.filename}", 400_000))
+        s.trends[key] = results.words(results.judge(tail, stages, finished=True))
+    return s.trends[key]
+
+
 def results_csv(app, s, request, body):
     """Every independent case or staged operating point in a spreadsheet."""
     run_id = request.path_params["run"]
@@ -542,8 +585,17 @@ def results_csv(app, s, request, body):
             if run["kind"] in ("sweep", "rbv") and n < len(spec.get("rows", [])):
                 row.update(zip(spec["columns"], spec["rows"][n]))
             folder = cluster.path(f"{runs.RUNS}/{run_id}/case_{n}")
+            if run["kind"] == "continuation":
+                path = f"{folder}/beta_results.csv"
+                points = engine.parse_points(read_text(sftp, path), spec) if exists(sftp, path) else None
+                rows.extend([{**row, **dict(zip(points["columns"], r))} for r in points["rows"]] if points else [row])
+                continue
+            row["convergence"] = _trend(s, sftp, folder, case, spec.get("stages") if run["kind"] == "rbv" else None)
             if run["kind"] == "rbv" and spec.get("stages"):
-                rows.extend(stage_results(sftp, folder, spec, case, row))
+                staged = stage_results(sftp, folder, spec, case, row)
+                for r in staged[:-1]:
+                    r["convergence"] = ""                       # judged on the last stage only
+                rows.extend(staged)
                 continue
             path = f"{folder}/reports.out"
             if exists(sftp, path):
@@ -635,7 +687,7 @@ async def upload(app, s, request):
     relative = posixpath.join(folder, name)
     replace = request.query_params.get("replace") == "1"
     part = f"{target}.{secrets.token_hex(12)}.uploading"
-    manager = cluster.sftp(timeout=120)
+    manager = cluster.sftp(timeout=120, fresh=True)
     sftp = await run_in_threadpool(manager.__enter__)
     done = 0
     try:
@@ -691,7 +743,7 @@ def download(app, s, request, body):
     """One file through the browser's own download, for the PACE files page."""
     cluster = s.need()
     path = cluster.path(request.query_params["path"])
-    manager = cluster.sftp(timeout=120)
+    manager = cluster.sftp(timeout=120, fresh=True)
     sftp = manager.__enter__()
     try:
         size = sftp.stat(path).st_size
@@ -734,8 +786,8 @@ def delete_file(app, s, request, body):
                (cluster.host, cluster.username, cluster.port)
                for session in app.sessions.values() for t in session.transfers.values()):
             raise PaceError("A save to your laptop is in progress", "Wait for it to finish or stop the save before deleting.", code="busy")
-        source = (HERE / "remote_delete.py").read_text(encoding="utf-8")
-        cmd = "python3 -c " + " ".join(shlex.quote(arg) for arg in (source, cluster.scratch, path, kind))
+        source = (HERE / "remote.py").read_text(encoding="utf-8")
+        cmd = "python3 -c " + " ".join(shlex.quote(arg) for arg in (source, "delete", cluster.scratch, path, kind))
         out, err, status = cluster.run(cmd, timeout=180)
         try:
             result = json.loads(out.strip().splitlines()[-1])
@@ -747,6 +799,8 @@ def delete_file(app, s, request, body):
     for session in app.sessions.values():
         session.status.clear()
         session.logs.clear()
+        session.plots.clear()
+        session.trends.clear()
     return result
 
 
@@ -852,14 +906,23 @@ def change_transfer(app, s, request, body):
 # ---------------------------------------------------------------- team presets
 def list_presets(app, s, request, body):
     found = []
-    for path in sorted(PRESETS.glob("*.json")):
-        try:
-            preset = json.loads(path.read_text(encoding="utf-8"))
-            found.append({"id": path.stem, "name": str(preset["name"]), "description": str(preset.get("description", "")),
-                          "spec": {k: v for k, v in preset["spec"].items() if k in runs.DEFAULTS}})
-        except (OSError, ValueError, KeyError, AttributeError):
-            continue                        # one bad file shouldn't hide the rest
+    with PRESET_LOCK:
+        for path in sorted(PRESETS.glob("*.json")):
+            try:
+                if path.is_symlink():
+                    continue
+                preset = json.loads(path.read_text(encoding="utf-8"))
+                found.append({"id": path.stem, "name": str(preset["name"]), "description": str(preset.get("description", "")),
+                              "protected": path.stem in DEFAULT_PRESETS,
+                              "spec": {k: v for k, v in preset["spec"].items() if k in runs.DEFAULTS and k not in ("name", "sim", "email", "planned", "folder")}})
+            except (OSError, ValueError, KeyError, AttributeError, TypeError):
+                continue
+    found.sort(key=lambda p: (DEFAULT_PRESETS.index(p["id"]) if p["protected"] else len(DEFAULT_PRESETS), p["name"].casefold()))
     return {"presets": found}
+
+
+def _preset_protected():
+    raise PaceError("The built-in presets cannot be changed or removed", "Save a separate preset under a different name.", code="protected")
 
 
 def save_preset(app, s, request, body):
@@ -867,29 +930,83 @@ def save_preset(app, s, request, body):
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
     if not slug:
         raise PaceError("Give the preset a name", code="field", detail="preset_name")
-    path = PRESETS / f"{slug}.json"
-    # A renamed preset may keep its original filename (e.g. angle-sweep.json).
-    # Match the displayed name too, so saving it again does not create a duplicate.
-    matching = []
-    for candidate in PRESETS.glob("*.json"):
+    if slug in DEFAULT_PRESETS or name.casefold() in DEFAULT_PRESET_NAMES:
+        _preset_protected()
+    if not isinstance(body.get("spec"), dict):
+        raise PaceError("The preset needs simulation settings")
+    spec = {k: v for k, v in body["spec"].items() if k in runs.DEFAULTS and k not in ("name", "sim", "email", "planned", "folder")}
+    spec = preset_import.validate_spec(spec)
+    with PRESET_LOCK:
+        path = PRESETS / f"{slug}.json"
+        matching = []
+        for candidate in PRESETS.glob("*.json"):
+            if candidate.is_symlink():
+                continue
+            try:
+                saved_name = json.loads(candidate.read_text(encoding="utf-8"))["name"]
+                if isinstance(saved_name, str) and " ".join(saved_name.split()).casefold() == name.casefold():
+                    matching.append(candidate)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        if len(matching) > 1 or (matching and path.exists() and path not in matching):
+            raise PaceError("More than one preset matches that name", "Choose a different preset name.", code="field", detail="preset_name")
+        if matching:
+            path = matching[0]
+        if path.stem in DEFAULT_PRESETS or path.is_symlink():
+            _preset_protected()
+        if path.exists() and body.get("replace") is not True:
+            raise PaceError(f"There's already a preset called {name}", "Choose another name, or replace it.", code="exists")
+        tmp = path.with_suffix(f".{secrets.token_hex(6)}.tmp")
         try:
-            saved_name = json.loads(candidate.read_text(encoding="utf-8"))["name"]
-            if isinstance(saved_name, str) and " ".join(saved_name.split()).casefold() == name.casefold():
-                matching.append(candidate)
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-    if len(matching) > 1 or (matching and path.exists() and path not in matching):
-        raise PaceError("More than one preset matches that name", "Choose a different preset name.", code="field", detail="preset_name")
-    if matching:
-        path = matching[0]
-    if path.exists() and body.get("replace") is not True:
-        raise PaceError(f"There's already a preset called {name}", "Choose another name, or replace it.", code="exists")
-    # A preset is for everyone, so it leaves out the person's own details.
-    spec = {k: v for k, v in body["spec"].items() if k in runs.DEFAULTS and k not in ("name", "sim", "email", "planned")}
-    PRESETS.mkdir(exist_ok=True)
-    path.write_text(json.dumps({"name": name, "description": " ".join(str(body.get("description", "")).split())[:200], "spec": spec}, indent=2) + "\n", encoding="utf-8")
-    return {"id": path.stem}
+            PRESETS.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps({"name": name, "description": " ".join(str(body.get("description", "")).split())[:200], "spec": spec}, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as exc:
+            raise PaceError("Couldn't save the preset", "Make sure the extracted Pace Manager folder is writable.") from exc
+        finally:
+            tmp.unlink(missing_ok=True)
+        return {"id": path.stem}
 
+
+def delete_preset(app, s, request, body):
+    preset_id = body.get("id")
+    if not isinstance(preset_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", preset_id):
+        raise PaceError("Invalid preset")
+    if preset_id in DEFAULT_PRESETS:
+        _preset_protected()
+    with PRESET_LOCK:
+        path = PRESETS / f"{preset_id}.json"
+        if not path.is_file() or path.is_symlink():
+            raise PaceError("That preset no longer exists")
+        try:
+            path.unlink()
+        except OSError as exc:
+            raise PaceError("Couldn't remove the preset", "Make sure the extracted Pace Manager folder is writable.") from exc
+    return {"ok": True}
+
+
+async def import_preset_package(app, s, request):
+    # Only read the bounded archive. No extraction, no execution and no PACE connection.
+    size = 0
+    limit = preset_import.MAX_ARCHIVE
+    if int(request.headers.get("content-length") or 0) > limit:
+        raise PaceError("This ZIP is larger than 256 MB", "Extract it and choose the script folder instead.", code="import")
+    with tempfile.SpooledTemporaryFile(max_size=2*1024*1024) as source:
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > limit:
+                raise PaceError("This ZIP is larger than 256 MB", "Extract it and choose the script folder instead.", code="import")
+            await run_in_threadpool(source.write, chunk)
+            app.last_seen = time.monotonic()
+        source.seek(0)
+        return await run_in_threadpool(preset_import.inspect_zip, source)
+
+
+import_preset_package.raw = True
+
+
+def import_preset_folder(app, s, request, body):
+    return preset_import.inspect_folder(body)
 
 def quit_app(app, s, request, body):
     disconnect(app, s, request, body)
@@ -898,7 +1015,7 @@ def quit_app(app, s, request, body):
 
 # ---------------------------------------------------------------- putting it together
 class FreshFiles(StaticFiles):
-    """Browsers check for a newer copy each time, so an update from GitHub shows up straight away."""
+    """Serve the local interface without stale browser-cached assets."""
 
     async def get_response(self, path, scope):
         response = await super().get_response(path, scope)
@@ -942,5 +1059,7 @@ def build(app):
         r("/choose-folder", choose_folder, "POST"), r("/transfers", list_transfers), r("/transfers/{id}", change_transfer, "POST"),
         r("/files", list_files), r("/sims", find_sims), r("/upload", upload, "POST"), r("/download", download), r("/files/delete", delete_file, "POST"),
         r("/presets", list_presets), r("/presets", save_preset, "POST"),
+        r("/presets/delete", delete_preset, "POST"), r("/presets/import-package", import_preset_package, "POST"),
+        r("/presets/import-folder", import_preset_folder, "POST"),
         Mount("/static", FreshFiles(directory=HERE / "static")),
     ])

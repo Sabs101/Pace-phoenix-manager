@@ -95,42 +95,7 @@ if [ -f progress.txt ] || ls ckpt_*.sim > /dev/null 2>&1; then
 fi
 
 # -------------Generate Machine File---------------- #
-# PACE_SHARED_MACHINEFILE_V1
-# Keep the hostname list on shared scratch, not a compute node's local /tmp.
-pace_make_machinefile() {
-  # PACE_SLURM_MEMORY_V1
-  # CPU jobs request --mem-per-cpu. A nested sbatch can inherit a watcher's
-  # per-node memory variable; keep the allocated CPU setting, not the stale one.
-  # If Slurm supplied only a per-node allocation, retain it. Never change SBATCH
-  # requests or the actual allocation.
-  if [ -n "${SLURM_MEM_PER_CPU:-}" ]; then
-    unset SLURM_MEM_PER_NODE SLURM_MEM_PER_GPU
-  else
-    unset SLURM_MEM_PER_CPU SLURM_MEM_PER_GPU
-  fi
-  local expected="${SLURM_NTASKS:-}" 
-  if ! [[ "$expected" =~ ^[1-9][0-9]*$ ]]; then
-    echo "ERROR: invalid SLURM_NTASKS; cannot build machinefile" >&2
-    return 1
-  fi
-  MACHINEFILE=$(mktemp "$(pwd -P)/.pace_machinefile.${SLURM_JOB_ID}.${SLURM_RESTART_COUNT:-0}.XXXXXX") || {
-    echo "ERROR: cannot create shared machinefile in the case directory" >&2; return 1;
-  }
-  if ! (set -o pipefail; timeout 120 srun --ntasks="$expected" -l /bin/hostname |
-       LC_ALL=C sort -n | awk -v expected="$expected" '
-         NF != 2 || $1 != (NR-1) ":" || $2 !~ /^[A-Za-z0-9_.-]+$/ { bad=1 }
-         { print $2 }
-         END { if (bad || NR != expected) exit 1 }
-       ' > "$MACHINEFILE"); then
-    echo "ERROR: machinefile generation failed; expected $expected Slurm ranks" >&2
-    rm -f -- "$MACHINEFILE"
-    return 1
-  fi
-  NP=$(wc -l < "$MACHINEFILE")
-  echo "Shared machinefile: $MACHINEFILE ($NP ranks)"
-}
-pace_cleanup_machinefile() { [ -z "${MACHINEFILE:-}" ] || rm -f -- "$MACHINEFILE"; }
-trap pace_cleanup_machinefile EXIT
+@@MACHINEFILE@@
 pace_make_machinefile || exit 1
 
 # ----------------Sanity Checks--------------------- #

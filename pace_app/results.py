@@ -1,11 +1,15 @@
-"""Turns a failed case's log into what went wrong and what to do about it.
-
-To teach the app a new failure, add an entry to KNOWN: text that appears in the
-log, a short title, why it happened, and the next step. The first match wins, so
-put specific problems above general ones.
-"""
+"""Reading what a case left behind: why it failed, whether to trust it, and which pictures it made."""
 import re
+import stat
+from decimal import Decimal
 
+import numpy as np
+
+from . import engine
+
+# ---------------------------------------------------------------- why a case failed
+# To teach the app a new failure, add an entry to KNOWN: text that appears in the log, a short title,
+# why it happened, and the next step. The first match wins, so put specific problems above general ones.
 KNOWN = [
     (r"lastModified|Cannot create .*\.star-|non-existent directory",
      "STAR-CCM+ had nowhere to write its settings",
@@ -72,7 +76,7 @@ KNOWN = [
     (r"(?i:host file[^\n]*(?:cannot be found|not found)|machinefile generation failed|cannot create shared machinefile|invalid SLURM_NTASKS|machinefile is empty)",
      "STAR-CCM+ could not use the Slurm machine file",
      "The parallel solver could not read its host list or the allocation did not return the expected ranks. Older Pace scripts placed the file in node-local /tmp.",
-     "Use the updated Pace app and Start again from the last checkpoint. The new launcher creates the host list on shared scratch. If it still fails, send the log to PACE support."),
+     "Start again from the last checkpoint. The launcher creates the host list on shared scratch. If it still fails, send the log to PACE support."),
     (r"(?i:Connection to [^\n]+ closed by remote host|Server process exited with code\s*:\s*255)",
      "The parallel solver connection was interrupted",
      "STAR-CCM+ lost a remote connection or its server exited. The log alone does not establish why.",
@@ -110,8 +114,8 @@ MEMORY_CONFLICT = (
     "Conflicting Slurm memory settings",
     "The solver could not start because Slurm received incompatible memory settings, "
     "usually inherited from an automatic recovery job. This is not numerical instability.",
-    "Start again using the updated Pace app. It clears the inherited settings and preserves "
-    "the simulation's original resource request and available checkpoint."
+    "Start again. Pace clears the inherited settings and preserves the simulation's "
+    "original resource request and available checkpoint."
 )
 
 
@@ -206,3 +210,106 @@ def current_attempt(entries, job_id, read):
         candidates = [n for n in candidates if solver[n][1] == actual]
     name = max(candidates, key=lambda n: (int(solver[n][1]), int(solver[n][2] or 0), int(solver[n][3] or 0))) if candidates else ""
     return slurm_name, current, name
+
+
+# ---------------------------------------------------------------- is the solution trustworthy?
+# A run with a fixed number of iterations ends whether or not the forces have settled, and STAR doesn't
+# say so. This compares the two halves of the last part of the run, never the residuals alone.
+DRIFT = 0.01          # the average moved by more than 1% between the two halves
+SWING = 0.05          # or the value is still swinging by more than 5%
+FEWEST = 50           # iterations needed before saying anything
+NOT_A_RESULT = re.compile(r"time|elapsed|cfl|courant|iteration|memory|cpu|time.?step|under.?relax|\by\+", re.I)
+
+
+def judge(df, stages=None, finished=True):
+    """{"state": "settled" | "moving" | "invalid", "window": iterations, "monitors": [...]} or None if it can't tell."""
+    if df is None or df.empty:
+        return None
+    last = df.iloc[-3:]                                          # the log parser stores a printed NaN as infinity
+    broken = [str(c) for c in df.columns if np.isinf(last[c].to_numpy(float)).any()]
+    if broken:
+        return {"state": "invalid", "window": 0, "monitors": [{"name": c} for c in broken]}
+    if not finished:
+        return None
+    end = int(df.index[-1])
+    length = end - int(df.index[0]) + 1
+    window = max(FEWEST, min(500, length // 5))
+    if stages:                                                   # never compare across a change of angle
+        window = min(window, int(stages[-1][1]) // 2)
+    part = df.loc[df.index > end - window]
+    if len(part) < FEWEST:
+        return None
+    moving = []
+    for name in df.columns:
+        if engine.is_solver_residual(name) or NOT_A_RESULT.search(str(name)):
+            continue
+        v = part[name].to_numpy(float)
+        v = v[np.isfinite(v)]
+        if len(v) < FEWEST:
+            continue
+        # A moment that should be zero has no meaningful percentage, so measure it against its own history.
+        past = df[name].to_numpy(float)
+        low, high = np.percentile(past[np.isfinite(past)], [5, 95])
+        scale = max(abs(v.mean()), 0.05 * (high - low), 1e-6)
+        half = len(v) // 2
+        drift, swing = abs(v[half:].mean() - v[:half].mean()) / scale, (v.max() - v.min()) / scale
+        if drift > DRIFT or swing > SWING:
+            moving.append({"name": str(name), "drift": float(drift), "swing": float(swing)})
+    return {"state": "moving" if moving else "settled", "window": len(part), "monitors": moving}
+
+
+def words(health):
+    """One cell for the results table."""
+    if not health:
+        return "not checked"
+    names = "; ".join(m["name"] for m in health["monitors"])
+    return {"settled": "settled", "moving": f"still changing: {names}", "invalid": f"not a number: {names}"}[health["state"]]
+
+
+# ---------------------------------------------------------------- pictures STAR-CCM+ exported
+_NUMBER = r"[+-]?\d+(?:\.\d+)?"
+_NESTED = re.compile(rf"(outer|alpha)_({_NUMBER})_beta_({_NUMBER})_(.+)", re.I)
+_SWEEP = re.compile(rf"(beta|alpha|outer)_({_NUMBER})_(.+)", re.I)
+PNG_LIMIT = 64 * 1024 * 1024
+
+
+def number_text(value):
+    # Strip insignificant zeros, not significant digits. No float conversion.
+    n = Decimal(value)
+    return "0" if not n else format(n, "f").rstrip("0").rstrip(".") if "." in value else format(n, "f")
+
+
+def describe(name):
+    stem = name[:-4]
+    nested = _NESTED.fullmatch(stem)
+    single = _SWEEP.fullmatch(stem)
+    if nested:
+        key, a, b, stem = nested.groups()
+        condition = [(key.lower(), number_text(a)), ("beta", number_text(b))]
+    elif single:
+        key, a, stem = single.groups()
+        condition = [(key.lower(), number_text(a))]
+    else:
+        condition = []
+    short = re.sub(r"(?:[_ ]+Monitor[_ ]+Plot|[_ ]+Monitor)$", "", stem, flags=re.I) or stem
+    if "residual" in short.lower():
+        group = "residuals"
+    elif re.search(r"coefficient|force|moment|lift|drag|(?:^|[_ ])c[dlmxyznb](?:$|[_ ])", short, re.I):
+        group = "forces"
+    else:
+        group = "other"
+    return {"name": name, "short": short + ".png", "label": short.replace("_", " "),
+            "condition": [{"parameter": key, "value": value} for key, value in condition], "group": group}
+
+
+def valid_name(name):
+    return bool(name and name.lower().endswith(".png") and name != ".png"
+                and not re.search(r"[/\\\x00-\x1f]", name))
+
+
+def native_plots(entries):
+    records = []
+    for a in entries:
+        if valid_name(a.filename) and stat.S_ISREG(a.st_mode) and 0 < a.st_size <= PNG_LIMIT:
+            records.append({**describe(a.filename), "size": a.st_size, "modified": a.st_mtime})
+    return sorted(records, key=lambda p: (-p["modified"], p["name"].casefold(), p["name"]))

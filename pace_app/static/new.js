@@ -1,9 +1,128 @@
-// New run, in three steps: the simulation, what to run, then check and submit.
 import { api, ask, clearFields, confirm, count, field, h, icon, markField, problemBox, size, when, working } from "./lib.js";
-import { pathLine } from "./drawing.js";
-import { combine, MAX_CASES, parseSweepTable, validateTable } from "./sweep-table.js";
-export { combine } from "./sweep-table.js";
-import { claim, mayStopUpload, onUpload, startUpload, stopUpload, upload, uploading, uploadText } from "./uploads.js";
+import { pathLine } from "./plots.js";
+import { claim, mayStopUpload, onUpload, startUpload, stopUpload, upload, uploading, uploadText } from "./saves.js";
+
+// Pure case-table parsing, validation, and bounded range expansion.
+const MAX_CASES = 500;
+const NUMBER_SOURCE = "[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?";
+const DECIMAL = new RegExp("^" + NUMBER_SOURCE + "$");
+const RANGE = new RegExp("^(" + NUMBER_SOURCE + ")\\s+to\\s+(" + NUMBER_SOURCE + ")\\s+by\\s+(" + NUMBER_SOURCE + ")$", "i");
+const isNumber = value => DECIMAL.test(String(value ?? "").trim()) && Number.isFinite(Number(value));
+const isId = name => /^id$/i.test(name);
+const limit = () => new Error("That makes more than 500 cases. Split the sweep into smaller runs.");
+
+function namesOf(columns, allowId = false) {
+  if (!Array.isArray(columns) || !columns.length) throw new Error("Name at least one parameter.");
+  const names = columns.map(c => String(c ?? "").trim());
+  if (names.some(c => !c)) throw new Error("Name every parameter column or remove unused columns.");
+  if (names.some(c => /[,\t\r\n"]/.test(c))) throw new Error("Parameter names cannot contain commas, quotes, tabs or line breaks.");
+  if (!allowId && names.some(isId)) throw new Error("ID is reserved for case numbers. Remove that parameter column.");
+  const keys = names.map(n => isId(n) ? "ID" : n);
+  if (new Set(keys).size !== keys.length) throw new Error("Parameter names must be unique.");
+  return names;
+}
+
+function validateTable(columns, rows) {
+  const names = namesOf(columns);
+  if (!Array.isArray(rows) || !rows.length) throw new Error("Add at least one case.");
+  if (rows.length > MAX_CASES) throw limit();
+  const data = rows.map((row, i) => {
+    if (!Array.isArray(row) || row.length !== names.length) throw new Error("Case " + i + " must have exactly " + names.length + " values.");
+    return row.map((value, j) => {
+      const v = String(value ?? "").trim();
+      if (!isNumber(v)) throw new Error("Case " + i + ": " + names[j] + " needs a finite number.");
+      return v;
+    });
+  });
+  return {columns: names, rows: data};
+}
+
+// Excel can quote a CSV cell even if the name or numeric value has no comma.
+function parseLine(line, separator, lineNumber) {
+  const cells = [];
+  let cell = "", quoted = false, closed = false;
+  const bad = () => new Error("Invalid quoting on line " + lineNumber + ".");
+  for (let i=0; i<line.length; i++) {
+    const c = line[i];
+    if (quoted) {
+      if (c === '"') {
+        if (line[i+1] === '"') { cell += '"'; i++; }
+        else { quoted = false; closed = true; }
+      } else cell += c;
+    } else if (c === separator) {
+      cells.push(cell.trim()); cell = ""; closed = false;
+    } else if (closed) {
+      if (!/\s/.test(c)) throw bad();
+    } else if (c === '"') {
+      if (cell.trim()) throw bad();
+      cell = ""; quoted = true;
+    } else cell += c;
+  }
+  if (quoted) throw bad();
+  cells.push(cell.trim());
+  return cells;
+}
+
+function parseSweepTable(text, currentColumns) {
+  const lines = String(text).replace(/^\uFEFF/, "").split(/\r\n|\n|\r/).filter(line => line.trim());
+  if (!lines.length) throw new Error("The case table is empty.");
+  if (lines.length > MAX_CASES + 1) throw limit();
+  const separator = lines[0].includes("\t") ? "\t" : ",";
+  const records = lines.map((line,i) => parseLine(line, separator, i+1));
+  const header = !records[0].every(isNumber);
+  let names;
+  if (header) {
+    names = namesOf(records.shift(), true);
+    if (names.some(isNumber)) throw new Error("The first row must contain all parameter names or all numeric values.");
+  } else names = namesOf(currentColumns);
+  if (!records.length) throw new Error("The table needs at least one data row.");
+  if (records.length > MAX_CASES) throw limit();
+  records.forEach((row,i) => {
+    if (row.length !== names.length) throw new Error("Row " + (i + (header ? 2 : 1)) + " has " + row.length + " values; expected " + names.length + ". Include a header if your columns have changed.");
+  });
+  const keep = names.map((name,i) => isId(name) ? -1 : i).filter(i => i >= 0);
+  return validateTable(keep.map(i => names[i]), records.map(row => keep.map(i => row[i])));
+}
+
+function combine(text) {
+  const lines = String(text).split(/\r?\n/).filter(l => l.trim());
+  if (!lines.length) throw new Error("Write at least one parameter.");
+  const axes = [];
+  let total = 1;
+  for (const line of lines) {
+    const m = line.match(/^\s*([^=:]+?)\s*[=:]\s*(.+?)\s*$/);
+    if (!m) throw new Error("Write each line as a parameter name, an equals sign, then values.");
+    const name = m[1].trim(), range = m[2].match(RANGE);
+    namesOf([...axes.map(a => a[0]), name]);
+    let values;
+    if (range) {
+      const [a, b, by] = range.slice(1).map(Number);
+      if (![a,b,by].every(Number.isFinite) || by === 0 || (b !== a && Math.sign(b-a) !== Math.sign(by))) {
+        throw new Error("Use a non-zero step toward the end of the range for " + name + ".");
+      }
+      const ratio = (b === a ? 0 : (b-a)/by);
+      const n = Math.floor(ratio + 1e-9) + 1;
+      if (!Number.isFinite(n) || n > Math.floor(MAX_CASES/total)) throw limit();
+      values = Array.from({length:n}, (_,i) => {
+        const raw = a+i*by, rounded = Number(raw.toPrecision(15));
+        return String(Math.abs(rounded-raw) <= Math.abs(by)*1e-9 ? rounded : raw);
+      });
+      if (new Set(values).size !== values.length) throw new Error("The step for " + name + " is too small for numeric precision.");
+    } else {
+      values = m[2].split(/[,\s]+/).filter(Boolean);
+      if (!values.length || values.some(v => !isNumber(v))) throw new Error(name + " has a value that isn't a finite number.");
+      if (values.length > Math.floor(MAX_CASES/total)) throw limit();
+    }
+    axes.push([name, values]);
+    total *= values.length;
+  }
+  let rows = [[]];
+  for (const [, values] of axes) rows = rows.flatMap(r => values.map(v => [...r, v]));
+  return validateTable(axes.map(([name]) => name), rows);
+}
+
+// ----------------------------------------------------------------------
+// New run, in three steps: the simulation, what to run, then check and submit.
 
 const STEPS = ["Simulation", "Cases", "Check and submit"];
 const KINDS = {
@@ -24,6 +143,7 @@ export function newRunView(main, _, app) {
   const { defaults, email } = app.state, saved = load();
   const spec = { ...defaults, email, ...(saved?.spec || {}) };
   if (!spec.email) spec.email = email;
+  if (spec.kind === "continuation" && spec.cfl === "ramp") spec.cfl = "file";
   let step = saved?.step || 0, file = saved?.file || (saved?.spec?.sim ? { path: saved.spec.sim, name: saved.spec.sim.split("/").pop() } : null), from = saved?.from || "", checking = null, paid = false, testOnly = !saved?.all, checked = null;
   const id = saved?.id || crypto.randomUUID(), mine = () => upload?.owner === id, sendingMine = () => mine() && uploading();
   const keep = () => store({ id, spec, step, file, from, all: !testOnly, advanced: saved?.advanced });
@@ -42,6 +162,7 @@ export function newRunView(main, _, app) {
   const num = (key, props = {}) => h("input", { type: "number", inputmode: "decimal", step: "any", value: String(spec[key] ?? ""), oninput: (e) => set(key, e.target.value === "" ? null : Number(e.target.value)), ...props });
   const tick = (key, title, help, redraw) => h("label", { class: "choice" }, h("input", { type: "checkbox", checked: !!spec[key], onchange: (e) => set(key, e.target.checked, redraw) }), h("span", {}, h("b", {}, title), help && h("small", {}, help)));
   const table = () => ["sweep", "rbv"].includes(spec.kind);
+  const fileStopping = () => ["single", "sweep"].includes(spec.kind) && spec.use_file_stopping;
   const CFL_KINDS = ["single", "sweep", "continuation", "rbv"];
   const cflWords = () => !CFL_KINDS.includes(spec.kind) ? "" : spec.cfl === "fixed" ? `CFL fixed at ${spec.cfl_value}` : spec.cfl === "ramp" ? `CFL ramps to ${spec.cfl_value}` : "CFL from the file";
   const leafOf = (name) => (name || "").trim().replace(/[^A-Za-z0-9_.-]+/g, "_").replace(/^\.+|\.+$/g, "").slice(0, 60) || "Results";
@@ -53,8 +174,9 @@ export function newRunView(main, _, app) {
     const item = (label, value) => value && [h("dt", {}, label), h("dd", {}, value)];
     side.replaceChildren(...[h("h2", {}, spec.name || "Your run"), h("dl", {}, [
       item("Simulation", file?.name || (sendingMine() && `${upload.name}, uploading`)), item("Folder on PACE", spec.name && where()), item("Running", KINDS[spec.kind][0] + (table() || cases() > 1 ? `, ${count(cases(), "case")}` : "")),
-      item("Iterations", spec.kind === "rbv" ? spec.stages.reduce((n, x) => n + Number(x[1] || 0), 0).toLocaleString() + " per case" : ["single", "sweep"].includes(spec.kind) && Number(spec.iterations).toLocaleString()),
+      item("Iterations", spec.kind === "rbv" ? spec.stages.reduce((n, x) => n + Number(x[1] || 0), 0).toLocaleString() + " per case" : fileStopping() ? "Stopping criteria in the .sim" : ["single", "sweep"].includes(spec.kind) && Number(spec.iterations).toLocaleString()),
       item("Queue", spec.queue === "embers" ? "Free" : `Paid, from ${spec.account}`), item("Computer", machine()), item("Started from", from)].filter(Boolean).map((pair) => h("div", {}, pair))),
+      spec.custom_macros?.length > 0 && h("p", { class: "quiet small", style: "margin-top:10px" }, `${spec.custom_macros.length} custom macro(s) will run before solving.`),
       resumed && h("p", { class: "quiet small", style: "margin-top:16px" }, "These are the settings you were working on earlier."),
       (resumed || from || file || step > 0) && h("p", { style: "margin-top:10px" }, h("button", { class: "link", type: "button", onclick: startOver }, "Start over"))].filter(Boolean));
   }
@@ -177,13 +299,15 @@ export function newRunView(main, _, app) {
       }
       if (kind === "rbv" && !spec.rows.length) { spec.columns = [spec.stage_parameter || "parameter"]; spec.rows = [["0"]]; }
       if (kind === "sweep" && !spec.columns.length) { spec.columns = ["alpha"]; spec.rows = [["0"], ["4"], ["8"]]; }
+      if (kind === "continuation" && spec.cfl === "ramp") spec.cfl = "file";   // its macro can't ramp, so never carry that over
       set("kind", kind, true); form.querySelector("input[name=kind]:checked")?.focus();
     } }), h("span", {}, h("b", {}, KINDS[kind][0]), h("small", {}, KINDS[kind][1])));
     const more = ["rbv", "continuation", "mesh"];
     const parts = [heading("What should it run?"), h("fieldset", {}, h("legend", { class: "sr" }, "Kind of run"), h("div", { class: "choices" }, choice("single"), choice("sweep")),
       h("details", { open: more.includes(spec.kind) }, h("summary", {}, "More kinds of run"), h("div", { class: "choices" }, more.map(choice))))];
     if (["single", "sweep"].includes(spec.kind)) parts.push(
-      h("div", { class: "grid" }, field("Iterations", num("iterations", { min: 1, step: 1 }), "How long the solver runs. 1,000 is a common start.", "iterations")),
+      tick("use_file_stopping", "Use stopping criteria from the simulation", "Run until STAR-CCM+ stops according to the .sim. No fixed iteration limit or estimated finish time is imposed by Pace.", true),
+      !fileStopping() && h("div", { class: "grid" }, field("Iterations", num("iterations", { min: 1, step: 1 }), "How long the solver runs. 1,000 is a common start.", "iterations")),
       tick("mesh", "Build the mesh first", "Keep this on if any parameter changes geometry or requires remeshing. Turn it off only if the existing mesh is valid."));
     if (table()) parts.push(caseTable());
     if (spec.kind === "rbv") parts.push(stageTable());
@@ -247,7 +371,7 @@ export function newRunView(main, _, app) {
     const nameButton = () => { submitButton.textContent = testing() ? "Submit 1 test case" : cases() > 1 ? `Submit all ${cases()} cases` : "Submit to PACE"; };
     nameButton();
     const computer = h("div", {}, h("h2", { style: "margin-bottom:12px" }, "Computer"), h("div", { class: "grid" },
-      field("Time limit in hours (walltime)", num("hours", { min: 1, step: 1 }), "If it needs longer, it continues in a new job.", "hours"),
+      field("Time limit in hours (walltime)", num("hours", { min: 1, step: 1 }), fileStopping() ? "Recovery uses a STAR autosave if available; otherwise it may restart solving from the pre-solve checkpoint." : "If it needs longer, it continues in a new job.", "hours"),
       field("Computers (nodes)", num("nodes", { min: 1, step: 1 }), null, "nodes"),
       field("Cores (tasks per node)", num("cores", { min: 1, step: 1 }), "On each computer.", "cores"),
       field("Memory per core in MB", num("memory", { min: 256, max: 262144, step: 1 }), "7,500 fits a standard computer with 24 cores.", "memory"),
@@ -315,7 +439,7 @@ export function newRunView(main, _, app) {
         const post = (replace) => api("/presets", { name: name.value, description: about.value, spec, replace });
         const r = await working(button, where, () => post(false).catch(async (p) => { if (p.code === "field" && markField(box, p)) return undefined; if (p.code === "exists" && await confirm(p.message, "Replacing it changes it for everyone once you share it.", "Replace it")) return post(true); if (p.code !== "exists") throw p; }));
         if (r) close(true);
-      } }, h("p", {}, "It keeps the settings and the case table, not your file, name or email."), field("Preset name", name, null, "preset_name"), field("What it's for", about), where, h("div", { class: "row" }, button, h("button", { type: "button", onclick: () => close() }, "Cancel")));
+      } }, h("p", {}, "It keeps the settings and the case table, not your simulation path, run name or email."), field("Preset name", name, null, "preset_name"), field("What it's for", about), where, h("div", { class: "row" }, button, h("button", { type: "button", onclick: () => close() }, "Cancel")));
       return box;
     });
     if (done) trouble.replaceChildren(h("div", { class: "notice calm", role: "status" }, h("h3", {}, "Preset saved"), h("p", {}, "To share it, commit the presets folder to GitHub.")));
@@ -326,4 +450,3 @@ export function newRunView(main, _, app) {
   if (landed()) { take(); draw(); }          // it finished while another page was open
   return () => { unhook(); clearTimeout(checking); round++; document.body.classList.remove("on-new"); claim(null); };
 }
-

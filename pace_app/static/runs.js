@@ -1,12 +1,33 @@
-// Your runs: the list on the left, the open run on the right.
 import { announce, api, ask, confirm, copyButton, count, duration, field, h, markField, problemBox, repeat, size, when, working } from "./lib.js";
-import { pathLine } from "./drawing.js";
-import { livePlotPart } from "./live-plots.js";
-import { saveDialog } from "./saves.js";
-import { plotViewer } from "./plot-viewer.js";
 import { useDraft } from "./new.js";
+import { livePlotPart, pathLine, plotViewer } from "./plots.js";
+import { saveDialog } from "./saves.js";
 
-import { ACTIVE, stopTarget, recoveryText, canRestart } from "./run-controls.js";
+// Pure job-control helpers shared by the run dashboard and regression tests.
+const ACTIVE = ["queued", "starting", "meshing", "solving", "saving", "restarting"];
+// A case view must never silently turn a case stop into a whole-run stop.
+function stopTarget(run, caseView) {
+  if (caseView && run.cases.length > 1) return ACTIVE.includes(caseView.state) ? { case: caseView.case } : undefined;
+  return run.cases.some(c => ACTIVE.includes(c.state)) ? { case: null } : undefined;
+}
+function canRestart(run, c) {
+  return ["failed","stopped"].includes(c.state) ||
+    (c.state === "incomplete" && c.checkpoint && ["single","mesh","sweep","rbv"].includes(run.kind));
+}
+function recoveryText(cases) {
+  const available = cases.filter(c => c.checkpoint).length;
+  if(cases.some(c=>c.state==="incomplete")) {
+    return "The selected incomplete result is missing. Pace will verify its checkpoint and idle status before reopening the case; it will not overwrite an existing finished result. " +
+      (available===cases.length ? "It will try to resume from the saved state." : "Other selected cases without a checkpoint start from the original simulation.");
+  }
+  if (!available) return "No usable save point was found. Starting again will begin from the original simulation.";
+  if (available === cases.length) return "A saved simulation was found for each selected case. The launcher will try to resume from it; if it cannot be read, recovery may fail.";
+  return `${available} of ${cases.length} selected cases have a saved simulation. Cases without one start from the beginning.`;
+}
+
+// ----------------------------------------------------------------------
+// Your runs: the list on the left, the open run on the right.
+
 const seen = {
   all: () => { try { return JSON.parse(localStorage.getItem("pace-seen")) || {}; } catch { return {}; } },
   is: (run) => seen.all()[run.id] === run.state,
@@ -62,7 +83,7 @@ export function runsView(main, [runId, caseId], app) {
       if (open) seen.mark(run);
       return h("li", {}, h("a", { href: `#/runs/${run.id}`, "aria-current": open ? "true" : undefined },
         h("b", {}, run.name), finished && !seen.is(run) ? h("span", { class: "new" }, "New") : h("span", {}, run.minutes_left && busy ? duration(run.minutes_left) + " left" : ""),
-        h("span", { class: run.state === "failed" ? "failed" : "" }, run.label),
+        h("span", { class: run.state === "failed" || run.invalid ? "failed" : "" }, run.label),
         busy || (run.counts.total > 1 && !finished) ? meter(run.progress, run.state) : null));
     }));
     if (focused) list.querySelector(`a[href="${focused}"]`)?.focus();
@@ -126,11 +147,14 @@ function openRun(root, runId, caseId, app, changed) {
     try {
       const fresh = await api(`/runs/${runId}`), many = fresh.cases.length > 1;
       const number = caseId !== undefined ? Number(caseId) : many ? null : fresh.cases[0].case;
-      const opened = number === null ? null : await api(`/runs/${runId}/cases/${number}`);
+      const have = loadedCase?.plots?.version;
+      const opened = number === null ? null : await api(`/runs/${runId}/cases/${number}${have ? "?have=" + have : ""}`);
       if (left) return;
+      // Unchanged curves aren't sent again; keep the ones already on the page.
+      if (opened?.plots?.same) opened.plots = Boolean(opened.plots.previous_attempt) === Boolean(loadedCase.plots.previous_attempt) ? loadedCase.plots : { ...loadedCase.plots, previous_attempt: opened.plots.previous_attempt };
       run = fresh; loadedCase = opened;
     } catch (problem) {
-      if (run && !left && problem.code !== "signed_out") slot("stale", updated, () => h("div", { class: "notice", role: "status" }, h("h3", {}, `Not updating since ${new Date(updated).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`), h("p", {}, `${problem.message}. ${problem.help}`), h("p", {}, "What you see below may be out of date.")));
+      if (run && !left && problem.code !== "signed_out") slot("stale", updated, () => h("div", { class: "notice", role: "status" }, h("h3", {}, `Live data unavailable since ${new Date(updated).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`), h("p", {}, `${problem.message}. ${problem.help}`), h("p", {}, "What you see below may be out of date.")));
       if (!run && !left && problem.code !== "signed_out") root.replaceChildren(problemBox(problem, h("a", { class: "button", href: "#/runs" }, "Back to your runs")));
       return;
     }
@@ -154,12 +178,13 @@ function openRun(root, runId, caseId, app, changed) {
       h("a", { class: "only-narrow", href: "#/runs" }, "All runs"),
       many && c && caseLinks(run, c.case)]);
     slot("head", [subject.state, subject.minutes_left, subject.label, subject.results, subject.checkpoint, run.cases.map((x) => [x.state, x.checkpoint]), loadedCase?.failure?.fix, home(c)], () => head(many, c));
-    if (c) slot("path", [c.state, c.progress, c.iteration, c.stage, home(c)], () => casePath(run, c, home(c)));
+    if (c) slot("path", [c.state, c.progress, c.iteration, c.points, c.stage, home(c)], () => casePath(run, c, home(c)));
     else slot("path", [run.progress, run.state], () => meter(run.progress, run.state));
+    slot("health", [c?.invalid, loadedCase?.health], () => c && health(c, loadedCase.health));
     slot("notice", [subject.state, loadedCase?.failure, c?.restarts, c?.checkpoint, c?.watcher_missing, loadedCase?.ignored], () => notice(c));
     if (!c) { slot("cases", run.cases, () => caseTable(run)); return; }
     work();
-    slot("numbers", loadedCase.reports, () => numbers(loadedCase.reports));
+    slot("numbers", [loadedCase.reports, loadedCase.points], () => loadedCase.points ? pointTable(loadedCase.points) : numbers(loadedCase.reports, c.invalid));
   }
 
   /** How far a finished case has come home, from 0 to 1. Null while PACE is still working on it. */
@@ -180,7 +205,7 @@ function openRun(root, runId, caseId, app, changed) {
       h("div", { class: "run-tools", style: "flex-basis:100%" },
         again.length > 0 && run.script && !["file", "settings"].includes(loadedCase?.failure?.fix) && h("button", { class: "link", type: "button", "data-key": "again", onclick: () => startAgain(run, again) }, again.length > 1 ? `Start ${again.length} cases again` : "Start again"),
         stopChoice && h("button", { class: "link danger", type: "button", "data-key": "stop", onclick: () => stop(stopChoice.case) }, stopChoice.case === null ? "Stop this run" : "Stop this case"),
-        (many || run.kind === "rbv") && h("a", { class: "small", style: "font-weight:600;font-size:15px", href: `/api/runs/${runId}/results.csv`, download: "" }, "Download the results table"),
+        (many || ["rbv", "continuation"].includes(run.kind)) && h("a", { class: "small", style: "font-weight:600;font-size:15px", href: `/api/runs/${runId}/results.csv`, download: "" }, "Download the results table"),
         run.spec?.kind && h("button", { class: "link", type: "button", "data-key": "copy", onclick: () => planned() && run.state === "finished" ? runAll() : copySettings() }, planned() && run.state === "finished" ? `Run all ${planned()} cases` : "Use these settings for a new run")));
   }
 
@@ -248,7 +273,7 @@ function openRun(root, runId, caseId, app, changed) {
       slot("work", ["none", loadedCase.case.state], () => loadedCase.case.state === "queued" ? null : h("p", { class: "quiet" }, "Plots and log lines appear here once STAR-CCM+ starts."));
       return;
     }
-    slot("work", "open", () => { parts = { plot: plotViewer({runId, caseNumber:loadedCase.case.case, createLive:()=>livePlotPart({runName:run.name, caseNumber:loadedCase.case.case, view, getGoal:()=>loadedCase.case.iterations})}), tail: tailPart() }; return h("div", { class: "solver-work" }, parts.plot.el, parts.tail.el); });
+    slot("work", "open", () => { parts = { plot: plotViewer({runId, caseNumber:loadedCase.case.case, createLive:()=>livePlotPart({runName:run.name, caseNumber:loadedCase.case.case, view})}), tail: tailPart() }; return h("div", { class: "solver-work" }, parts.plot.el, parts.tail.el); });
     parts.plot.update(data, loadedCase.native_plots || [], ACTIVE.includes(loadedCase.case.state));
     parts.tail.update(lines, loadedCase.warning, loadedCase.source);
   }
@@ -306,10 +331,34 @@ function openRun(root, runId, caseId, app, changed) {
 }
 
 
-function numbers(reports) {
+/** Finished isn't the same as right: say so when the results aren't numbers, or the forces were still moving. */
+function health(c, found) {
+  const bad = c.invalid?.length ? c.invalid : found?.state === "invalid" ? found.monitors.map((m) => m.name) : [];
+  if (bad.length) return h("div", { class: "notice bad", role: "alert" }, h("h2", {}, "This solution isn't valid"),
+    h("p", {}, `These came out as NaN or infinity: ${bad.join(", ")}. The solution diverged, so don't use any numbers or pictures from this case.`),
+    h("p", {}, h("b", {}, "What to do: "), "run it again with a lower CFL number or a slower ramp, and check the mesh near small gaps and sharp edges."));
+  if (found?.state === "moving") {
+    const percent = (v) => v >= 10 ? "over 1000%" : `${(v * 100).toPrecision(2)}%`;
+    return h("div", { class: "notice", role: "status" }, h("h2", {}, "May not be converged"),
+      h("p", {}, `Over the last ${found.window} iterations these were still changing:`),
+      h("ul", {}, found.monitors.slice(0, 8).map((m) => h("li", {}, h("b", {}, m.name), `: average moved ${percent(m.drift)}, swinging over a ${percent(m.swing)} range`))),
+      h("p", {}, "Check the plot before using the final values. It may need more iterations, or the flow may be unsteady."));
+  }
+  return null;
+}
+
+/** Every angle of a continuation run, as its macro recorded them. */
+function pointTable(points) {
+  const show = (v) => v === null ? "Not available" : typeof v === "number" ? String(+v.toPrecision(6)) : v.replaceAll("_", " ");
+  return h("div", {}, h("h2", { style: "margin-bottom:8px" }, "Results at each angle"), h("div", { class: "scroll", tabindex: "0", "aria-label": "Scrollable results" }, h("table", { class: "points" },
+    h("thead", {}, h("tr", {}, points.columns.map((c) => h("th", { class: "num" }, c === "point_status" ? "Status" : c)))),
+    h("tbody", {}, points.rows.map((r) => h("tr", {}, r.map((v) => h("td", { class: "num" }, show(v)))))))));
+}
+
+function numbers(reports, invalid = []) {
   const rows = Object.entries(reports);
   return rows.length ? h("div", {}, h("h2", { style: "margin-bottom:8px" }, "Results"), h("table", { class: "numbers" }, h("thead", {}, h("tr", {}, h("th", {}, "Report"), h("th", { class: "num" }, "Final value"))),
-    h("tbody", {}, rows.map(([k, v]) => h("tr", {}, h("td", {}, k), h("td", { class: "num" }, v === null ? "Not available" : String(+v.toPrecision(6)))))))) : null;
+    h("tbody", {}, rows.map(([k, v]) => h("tr", {}, h("td", {}, k), h("td", { class: "num" }, v === null ? (invalid.includes(k) ? "Not a number" : "Not available") : String(+v.toPrecision(6)))))))) : null;
 }
 
 const caseName = (run, n) => {
@@ -327,8 +376,8 @@ function sentence(run, c, bytes) {
   if (!c) return run.label + (left ? `. ${remaining(left)}.` : bytes ? `. ${size(bytes)} of solved files${run.state === "finished" ? "" : " so far"}.` : ".");
   return {
     queued: "Waiting for a free PACE computer. You can close this app; the run starts by itself.", starting: "Starting on PACE.", meshing: "Building the mesh. Time left appears once it starts solving.",
-    solving: left !== null && left !== undefined ? remaining(left) : run.kind === "continuation" ? "Stepping through the angles" : "Solving. Working out the time left.",
-    saving: "Saving the result on PACE.", finished: bytes ? `Finished. The solved file is on PACE, ready to save to your laptop${saved}.` : "Finished.",
+    solving: left !== null && left !== undefined ? remaining(left) : run.kind === "continuation" ? (c.points_total ? `Stepping through the angles. ${c.points} of ${c.points_total} solved.` : "Stepping through the angles.") : run.spec?.use_file_stopping ? "Solving using the simulation’s stopping criteria. Finish time is unknown." : "Solving. Working out the time left.",
+    saving: "Saving the result on PACE.", finished: c.invalid?.length ? "Finished, but the results aren't valid numbers." : bytes ? `Finished. The solved file is on PACE, ready to save to your laptop${saved}.` : "Finished.",
     restarting: c.checkpoint ? "Waiting to resume from an available save point." : "Waiting to run again. No usable save point is visible.", stopped: run.kind === "existing" ? "Not running. Made with the original app." : c.checkpoint ? "Stopped. A saved simulation is available for recovery." : "Stopped. No usable save point was found; starting again begins from the original simulation.", failed: c.label, unknown: c.label, incomplete: "The completion marker exists, but the saved simulation is missing or empty.",
   }[c.state];
 }
@@ -337,10 +386,10 @@ function casePath(run, c, home) {
   const meshes = run.spec?.mesh !== false || run.kind === "rbv";
   const kind = [...({ mesh: [["Queued", 2], ["Meshing", 5]], continuation: [["Queued", 2], ["Solving", 5.5]] }[run.kind] || (meshes ? [["Queued", 2], ["Meshing", 2.1], ["Solving", 3.2]] : [["Queued", 2], ["Solving", 5.3]])), ["Saved on PACE", 1.9], ["On your laptop", 1.9]];
   const solve = kind.findIndex(([k]) => k === "Solving"), mesh = kind.findIndex(([k]) => k === "Meshing");
-  const stages = kind.map(([label, share], i) => ({ label, share, note: i === solve && c.iterations ? `${(c.iteration || 0).toLocaleString()} of ${c.iterations.toLocaleString()}` : "" }));
+  const stages = kind.map(([label, share], i) => ({ label, share, note: i === solve && c.points_total ? `${c.points} of ${c.points_total} angles` : i === solve && c.iterations ? `${(c.iteration || 0).toLocaleString()} of ${c.iterations.toLocaleString()}` : "" }));
   if (c.state === "finished") return pathLine(stages, home >= 1 ? stages.length : stages.length - 1.01, "home", undefined, home || 0);
   const place = { saving: stages.length - 1.6, queued: .45, starting: .8 }[c.state];
-  const at = place ?? (c.iteration && solve >= 0 ? solve + Math.min(.98, c.progress) : c.stage === "solving" || c.state === "solving" ? solve + .02 : (c.stage === "meshing" || c.state === "meshing") && mesh >= 0 ? mesh + .5 : .6);
+  const at = place ?? ((c.iteration || c.points) && solve >= 0 ? solve + Math.min(.98, c.progress) : c.stage === "solving" || c.state === "solving" ? solve + .02 : (c.stage === "meshing" || c.state === "meshing") && mesh >= 0 ? mesh + .5 : .6);
   return pathLine(stages, at, { failed: "fail", stopped: "halt", restarting: "halt", unknown: "halt", incomplete: "fail" }[c.state] || "live");
 }
 
@@ -355,7 +404,7 @@ function caseTable(run) {
       h("colgroup", {}, widths.map((w,i)=>h("col",{style:i===widths.length-4?undefined:`width:${w}px`}))),
       h("thead", {}, h("tr", {}, h("th", {}, "Case"), columns.map((c) => h("th", { class: "num", title:c }, c)), h("th", {}, "Status"), h("th", {}, "Progress"), h("th", {}, "Time left"), h("th", { class: "num" }, "Solved file"))),
       h("tbody", {}, run.cases.map((c) => h("tr", {}, h("td", {}, h("a", { href: `#/runs/${run.id}/${c.case}`, "data-key": "case-" + c.case }, `Case ${c.case}`)), columns.map((_, i) => cell(run.table.rows[c.case]?.[i] ?? "", {class:"num"})),
-        cell(c.label, {style: c.state === "failed" ? "color:var(--red-deep);font-weight:700" : ""}), h("td", {}, meter(c.progress, c.state)), cell(c.state === "solving" ? duration(c.minutes_left) : ""),
+        cell(c.label, {style: c.state === "failed" || c.invalid?.length ? "color:var(--red-deep);font-weight:700" : ""}), h("td", {}, meter(c.progress, c.state)), cell(c.state === "solving" ? duration(c.minutes_left) : ""),
         cell(c.results.length ? size(c.results.reduce((n, f) => n + f.size, 0)) : "", {class:"num"}))))));
 }
 

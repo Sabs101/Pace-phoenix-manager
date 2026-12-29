@@ -1,0 +1,350 @@
+"""python -m unittest discover tests     (the job-script tests need bash and flock, so they skip on Windows)"""
+import json
+import os
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import paramiko
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from pace_app import engine, practice, remote, results, runs, server                # noqa: E402
+from pace_app.cluster import Cluster, PaceError                                           # noqa: E402
+
+SPEC = {"name": "test run", "sim": "pace_sims/practice_wing.sim", "email": "a@gatech.edu"}
+SWEEP = {**SPEC, "kind": "sweep", "columns": ["alpha"], "at_once": 2}
+read = lambda **k: runs.read_spec({**SPEC, **k})
+
+
+class Settings(unittest.TestCase):
+    def test_continuation_never_turns_a_ramp_into_a_fixed_cfl(self):
+        with self.assertRaises(PaceError) as c:
+            read(kind="continuation", cfl="ramp")
+        self.assertEqual(c.exception.detail, "cfl")
+        files, *_ = runs.build_files(read(kind="continuation"))
+        self.assertNotIn("CONSTANT_CFL", files["BetaContinuation.java"])
+
+    def test_every_kind_builds_complete_valid_scripts(self):
+        kinds = [dict(kind="single", cfl="ramp"), dict(kind="mesh"), dict(kind="continuation", beta_start=0, outer_name="alpha"),
+                 dict(kind="sweep", columns=["alpha"], rows=[["1"], ["2"]])]
+        kinds += [json.loads(p.read_text(encoding="utf-8"))["spec"] for p in (ROOT / "presets").glob("*.json")]
+        for k in kinds:
+            for name, text in runs.build_files(read(**k))[0].items():
+                self.assertNotIn("@@", text, name)
+                if name.endswith(".sbatch") and shutil.which("bash") and os.name != "nt":
+                    self.assertEqual(subprocess.run(["bash", "-n"], input=text, text=True, capture_output=True).stderr, "")
+
+
+class Convergence(unittest.TestCase):
+    def frame(self, lift):
+        i = np.arange(1, len(lift) + 1)
+        return pd.DataFrame({"Continuity": 1.0 / i, "Lift Monitor": lift, "Solver Elapsed Time": i * 3.0}, index=i)
+
+    def test_settled_moving_and_invalid(self):
+        flat, rng = 0.5 + np.exp(-np.arange(1000) / 60), np.random.default_rng(1)
+        self.assertEqual(results.judge(self.frame(flat + rng.normal(0, 1e-4, 1000)))["state"], "settled")
+        self.assertEqual([m["name"] for m in results.judge(self.frame(flat + np.arange(1000) * 5e-4))["monitors"]], ["Lift Monitor"])
+        bad = flat.copy(); bad[-5:] = np.inf
+        self.assertEqual(results.judge(self.frame(bad))["state"], "invalid")
+
+    def test_a_moment_that_should_be_zero_is_settled(self):
+        noise = np.exp(-np.arange(1000) / 60) * .02 + np.random.default_rng(2).normal(0, 1e-7, 1000)
+        self.assertEqual(results.judge(self.frame(noise))["state"], "settled")
+
+    def test_a_monitor_missing_from_the_new_log_is_not_a_nan(self):
+        df = self.frame(np.full(400, .5)); df.loc[390:, "Lift Monitor"] = np.nan
+        self.assertNotEqual((results.judge(df) or {}).get("state"), "invalid")
+
+    def test_printed_nan_is_recognised(self):
+        df = engine.parse_residual_log("  Iteration    Continuity\n" + "".join(f"{i:>11}{v:>14}\n" for i, v in [(1, "1.0"), (2, "NaN")]))
+        self.assertEqual(results.judge(df)["state"], "invalid")
+
+
+class Status(unittest.TestCase):
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp()); (self.d / "case_0").mkdir()
+        self.addCleanup(shutil.rmtree, self.d)
+
+    def test_continuation_reports_its_angles(self):
+        c = self.d / "case_0"
+        (c / "starccm_1_r0_try1.log").write_text("x")
+        (c / "beta_results.csv").write_text("beta,status,iterations,CL\n0.0,converged,900,0.1\n1.0,converged,900,0.2\n1.0,converged,900,0.25\n")
+        spec = {"beta_start": 0, "beta_end": 9, "beta_step": 1, "beta_name": "Beta"}
+        case = remote.case_state(str(self.d), 0, "continuation", True, spec)
+        case["job"] = {"state": "RUNNING", "live": True}
+        seen = runs.describe(case, {"kind": "continuation"}, time.time())
+        self.assertEqual((seen["state"], seen["progress"]), ("solving", .2))
+        table = engine.parse_points((c / "beta_results.csv").read_text(), spec)
+        self.assertEqual((table["columns"][0], len(table["rows"]), table["rows"][-1][-1]), ("Beta", 2, .25))
+
+    def test_nan_reports_are_flagged_but_unavailable_ones_are_not(self):
+        c = self.d / "case_0"
+        for f, t in {"case_finished.flag": "x", "case0_solved.sim": "x", "reports.out": "CL, NaN, \nCustom, NaN, ERROR\nCD, 0.02, \n"}.items():
+            (c / f).write_text(t)
+        case = remote.case_state(str(self.d), 0, "single", True, {})
+        self.assertEqual(case["invalid"], ["CL"])
+        self.assertIn("invalid", runs.describe(case, {}, time.time())["label"])
+
+    def test_finished_runs_never_ask_the_accounting_database(self):
+        root = self.d / "pace_runs"
+        for name, done in (("a", True), ("b", False)):
+            (root / name / "case_0").mkdir(parents=True)
+            (root / name / "run.json").write_text(json.dumps({"name": name, "kind": "single", "cases": [0], "spec": SPEC}))
+            (root / name / "case_0" / ".pace_last_job").write_text("77_0")
+            if done:
+                (root / name / "case_0" / "case_finished.flag").touch(); (root / name / "case_0" / "case0_solved.sim").write_text("x")
+        for only, expected in (("a", 0), ("b", 1), ("", 1)):
+            asked = []
+            with mock.patch.object(remote, "command", lambda a: (asked.append(a), ("", ""))[1]), mock.patch.object(remote, "print", lambda *_: None, create=True):
+                remote.status(str(root), only)
+            sacct = [a for a in asked if a[0] == "sacct"]
+            self.assertEqual(len(sacct), expected)
+            self.assertTrue(all("77_0" in a for a in sacct))
+
+
+FAKE = r'''#!/usr/bin/env python3
+import fcntl, json, os, re, sys
+db = os.environ["FAKE_DB"]; me = os.path.basename(sys.argv[0]); a = sys.argv[1:]
+lock = open(db + ".lock", "w"); fcntl.flock(lock, fcntl.LOCK_EX)
+d = json.load(open(db))
+opt = lambda k: next((x.split("=", 1)[1] for x in a if x.startswith(k + "=")), "")
+if me == "sbatch":
+    if "--test-only" in a: sys.exit(0)
+    script = next(x for x in a if x.endswith(".sbatch")); text = open(script).read()
+    array = opt("--array") or re.search(r"--array=(\S+)", text)[1]
+    tasks = []
+    for part in array.split("%")[0].split(","):
+        lo, _, hi = part.partition("-"); tasks += range(int(lo), int(hi or lo) + 1)
+    d["n"] += 1
+    for i in tasks:
+        d["jobs"].append(dict(id="%d_%d" % (d["n"], i), name=re.search(r"--job-name=(\S+)", text)[1], state="PENDING", dir=os.getcwd(), dep=opt("--dependency")))
+    print(d["n"] if "--parsable" in a else "Submitted")
+elif me == "squeue":
+    f = a[a.index("-o") + 1]
+    for j in d["jobs"]:
+        if j["state"] in ("PENDING", "RUNNING"):
+            print(f.replace("%i", j["id"]).replace("%T", j["state"]).replace("%Z", j["dir"]).replace("%j", j["name"]))
+elif me == "sacct":
+    for j in d["jobs"]:
+        if j["id"] == a[a.index("-j") + 1]: print(j["id"] + "|" + j["state"])
+elif me == "scancel":
+    for j in d["jobs"]:
+        if j["id"] in a: j["state"] = "CANCELLED"
+elif me == "scontrol":
+    d["throttle"].append(" ".join(a))
+json.dump(d, open(db, "w"))
+'''
+
+
+@unittest.skipUnless(shutil.which("flock") and os.name != "nt", "needs a Linux shell")
+class JobScripts(unittest.TestCase):
+    """The real shell commands, run against a stand-in for Slurm."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp()).resolve(); self.addCleanup(shutil.rmtree, self.d)
+        (self.d / "bin").mkdir(); (self.d / "db").write_text(json.dumps({"n": 100, "jobs": [], "throttle": []}))
+        for n in ("sbatch", "squeue", "sacct", "scancel", "scontrol"):
+            p = self.d / "bin" / n; p.write_text(FAKE); p.chmod(p.stat().st_mode | stat.S_IXUSR)
+        self.env = {**os.environ, "PATH": f"{self.d}/bin:{os.environ['PATH']}", "FAKE_DB": str(self.d / "db"), "USER": "me"}
+        self.c = practice.PracticeCluster("me", self.d / "scratch"); self.c.connect("")
+        self.c.advance = lambda: None
+        def run(command, timeout=60):
+            r = subprocess.run(["bash", "-c", command], capture_output=True, text=True, env=self.env, timeout=timeout)
+            return r.stdout, r.stderr, r.returncode
+        self.c.run = run
+
+    db = property(lambda self: json.loads((self.d / "db").read_text()))
+
+    def change(self, **states):
+        d = self.db
+        for j in d["jobs"]:
+            j["state"] = states.get("j" + j["id"], j["state"])
+        (self.d / "db").write_text(json.dumps(d))
+
+    def recover(self, folder, job, case):
+        script = "recover.sbatch" if (folder / "recover.sbatch").exists() else "rbv_recovery.sbatch"
+        return subprocess.run(["bash", script, job, str(case)], cwd=folder, capture_output=True, text=True, env={**self.env, "SLURM_SUBMIT_DIR": str(folder)})
+
+    def test_large_sweep_registers_every_recovery_job(self):
+        run = runs.submit(self.c, runs.read_spec({**SWEEP, "rows": [[str(i)] for i in range(40)]}))
+        watchers = [j for j in self.db["jobs"] if j["name"] == "pace-recover"]
+        self.assertEqual(sorted(j["dep"] for j in watchers), sorted(f"afterany:101_{i}" for i in range(40)))
+        self.assertFalse(list((self.d / "scratch/pace_runs" / run).glob("case_*/.pace_watcher_missing")))
+
+    def test_recovery_stays_inside_the_limit(self):
+        for spec in (runs.read_spec({**SWEEP, "rows": [[str(i)] for i in range(6)]}),
+                     runs.read_spec({**SWEEP, "name": "staged", "kind": "rbv", "stages": [[1, 10, False]], "rows": [[str(i)] for i in range(6)]})):
+            folder = self.d / "scratch/pace_runs" / runs.submit(self.c, spec)
+            first = next(j["id"].split("_")[0] for j in reversed(self.db["jobs"]) if not j["name"].startswith("pace-") )
+            (folder / "case_0" / "x@100.sim").write_text("save")
+            self.change(**{f"j{first}_0": "PREEMPTED", f"j{first}_1": "RUNNING", f"j{first}_2": "RUNNING"})
+            done = self.recover(folder, f"{first}_0", 0)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            again = [j for j in self.db["jobs"] if j["dir"] == str(folder) and not j["name"].startswith("pace-") and not j["id"].startswith(first)]
+            self.assertEqual(len(again), 1)
+            self.assertEqual(again[0]["dep"], f"afterany:{first}_1")               # waits for a slot
+            self.assertEqual(self.db["throttle"][-1], f"update JobId={first} ArrayTaskThrottle=1")
+            self.change(**{"j" + again[0]["id"]: "COMPLETED"})                      # and gives the share back
+            self.recover(folder, again[0]["id"], 0)
+            self.assertEqual(self.db["throttle"][-1], f"update JobId={first} ArrayTaskThrottle=2")
+
+    def test_a_helper_never_gives_up_too_early(self):
+        run = runs.submit(self.c, runs.read_spec({**SWEEP, "at_once": 1, "rows": [["0"]]})); folder = self.d / "scratch/pace_runs" / run
+        text = (folder / "recover.sbatch").read_text(); (folder / "recover.sbatch").write_text(text.replace("sleep 5", "sleep 0"))
+        job, solver = "101_0", lambda: [j for j in self.db["jobs"] if j["name"] != "pace-recover"]
+        for state in ("PENDING", "RUNNING"):                      # Slurm put the case back itself: keep watching
+            self.change(**{f"j{job}": state}); before = len(self.db["jobs"])
+            self.assertEqual(self.recover(folder, job, 0).returncode, 0)
+            added = self.db["jobs"][before:]
+            self.assertEqual([(j["name"], j["dep"]) for j in added], [("pace-recover", f"afterany:{job}")])
+        for i in range(25):                                       # kicked off again and again, but always further along
+            (folder / "case_0/case0_checkpoint.sim").write_text("x" * (i + 1))
+            self.change(**{f"j{job}": "PREEMPTED"}); self.recover(folder, job, 0)
+            self.assertEqual(len(solver()), i + 2)
+            job = solver()[-1]["id"]
+        for i in range(12):                                       # no new save any more: ten tries, then stop
+            self.change(**{f"j{job}": "TIMEOUT"}); self.recover(folder, job, 0); job = solver()[-1]["id"]
+        self.assertEqual(len(solver()), 1 + 25 + 9)          # the tenth run in a row without progress is the last
+        self.change(**{f"j{job}": "FAILED"}); n = len(self.db["jobs"])
+        self.recover(folder, job, 0); self.assertEqual(len(self.db["jobs"]), n)
+
+    def test_paid_queue_is_resubmitted_twice_at_most(self):
+        run = runs.submit(self.c, runs.read_spec({**SPEC, "queue": "inferno"})); folder = self.d / "scratch/pace_runs" / run
+        solver = lambda: [j for j in self.db["jobs"] if j["name"] != "pace-recover"]
+        for i in range(5):
+            (folder / "case_0/case0_checkpoint.sim").write_text("x" * (i + 1))
+            job = solver()[-1]["id"]; self.change(**{f"j{job}": "TIMEOUT"}); self.recover(folder, job, 0)
+        self.assertEqual(len(solver()), 3)
+
+    def test_an_older_run_gets_the_new_helper_when_restarted(self):
+        run = runs.submit(self.c, runs.read_spec({**SWEEP, "rows": [["0"]]})); folder = self.d / "scratch/pace_runs" / run
+        (folder / "recover.sbatch").write_text("#!/bin/bash\n#SBATCH --qos=embers\n#SBATCH --time=00:05:00\necho old\n")
+        runs.stop(self.c, run); runs.restart(self.c, run, [0])
+        text = (folder / "recover.sbatch").read_text()
+        self.assertIn("PACE_RECOVER_V2", text); self.assertIn("--time=00:05:00", text); self.assertNotIn("echo old", text)
+
+    def test_stop_then_restart(self):
+        run = runs.submit(self.c, runs.read_spec({**SWEEP, "rows": [["0"], ["4"]]}))
+        runs.stop(self.c, run)
+        self.assertTrue(all(j["state"] == "CANCELLED" for j in self.db["jobs"]))
+        runs.restart(self.c, run, [0, 1], {"hours": 3})
+        self.assertEqual(sum(j["state"] == "PENDING" for j in self.db["jobs"]), 4)
+
+
+class _Ssh(paramiko.ServerInterface):
+    def check_auth_password(self, *_): return paramiko.AUTH_SUCCESSFUL
+    def check_channel_request(self, *_): return paramiko.OPEN_SUCCEEDED
+    def check_channel_exec_request(self, channel, command):
+        def work():
+            r = subprocess.run(["bash", "-c", command.decode()], capture_output=True)
+            channel.sendall(r.stdout); channel.sendall_stderr(r.stderr); channel.send_exit_status(r.returncode); channel.close()
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+
+class _Sftp(paramiko.SFTPServerInterface):
+    opened = 0
+    def __init__(self, *a, **k): super().__init__(*a, **k); type(self).opened += 1
+    def stat(self, path):
+        try: return paramiko.SFTPAttributes.from_stat(os.stat(path))
+        except OSError as e: return paramiko.SFTPServer.convert_errno(e.errno)
+    def open(self, path, flags, attr):
+        h = paramiko.SFTPHandle(flags); h.readfile = open(path, "rb"); h.stat = lambda: self.stat(path); return h
+
+
+@unittest.skipUnless(shutil.which("bash") and os.name != "nt", "needs bash")
+class Connection(unittest.TestCase):
+    """The real SSH code, against a real SSH server on this computer."""
+
+    def test_commands_and_shared_file_channels(self):
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d)
+        listen = socket.create_server(("127.0.0.1", 0)); self.addCleanup(listen.close)
+        def serve():
+            t = paramiko.Transport(listen.accept()[0]); t.add_server_key(paramiko.RSAKey.generate(2048))
+            t.set_subsystem_handler("sftp", paramiko.SFTPServer, _Sftp); t.start_server(server=_Ssh())
+            self.addCleanup(t.close)
+        c = Cluster("me", "127.0.0.1", listen.getsockname()[1], Path(d) / "known"); c._find_scratch = lambda: d
+        self.addCleanup(c.close)
+        with mock.patch.object(c, "check_reachable"):
+            threading.Thread(target=serve, daemon=True).start(); c.connect("x")
+        for size in (0, 5, 300_000):                              # nothing may be lost when output and exit arrive together
+            for _ in range(8):
+                self.assertEqual(len(c.run(f"head -c {size} /dev/zero | tr '\\0' x")[0]), size)
+        (Path(d) / "f").write_text("hello")
+        for _ in range(5):
+            with c.sftp() as s:
+                self.assertEqual(s.open(f"{d}/f").read(), b"hello")
+        with self.assertRaises(FileNotFoundError), c.sftp() as s:
+            s.stat(f"{d}/missing")
+        self.assertEqual(_Sftp.opened, 1)
+        with c.sftp(fresh=True), c.sftp():
+            pass
+        self.assertEqual(_Sftp.opened, 2)
+        with self.assertRaises(OSError), c.sftp() as s:
+            raise OSError("broken off")
+        with c.sftp() as s:                                       # a channel that failed is never reused
+            s.stat(f"{d}/f")
+        self.assertEqual(_Sftp.opened, 3)
+
+
+class Practice(unittest.TestCase):
+    """Whole runs through the web app's own functions, with the clock wound forward."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.d)
+        self.app, self.s = server.App(self.d, True), server.Session()
+        self.s.cluster = practice.PracticeCluster("me", self.d / "practice").connect("")
+
+    def request(self, path=None, **query):
+        return mock.Mock(path_params=path or {}, query_params=query)
+
+    def finish(self, **spec):
+        run = runs.submit(self.s.cluster, read(**spec))
+        real, base = time.time, time.time()
+        for later in (5, 12, 60, 130, 260, 400):
+            with mock.patch.object(practice.time, "time", lambda: base + later):
+                self.s.cluster.advance()
+        self.s.status.clear()
+        return run
+
+    def case(self, run, **query):
+        return server.get_case(self.app, self.s, self.request({"run": run, "case": 0}, **query), None)
+
+    def csv(self, run):
+        return server.results_csv(self.app, self.s, self.request({"run": run}), None).body.decode()
+
+    def test_kinds(self):
+        rbv = dict(kind="rbv", columns=["alpha"], rows=[["0"]], stages=[[10, 300, False], [15, 400, False]])
+        for spec, state in ((dict(kind="single", iterations=600), "settled"), (dict(kind="single", name="drift", iterations=600), "moving"), (rbv, "settled")):
+            got = self.case(self.finish(**spec))
+            self.assertEqual((got["case"]["state"], got["health"]["state"]), ("finished", state), got["health"])
+        run = self.finish(kind="single", name="diverge", iterations=600)
+        self.assertEqual(len(self.case(run)["case"]["invalid"]), 3)
+        self.assertIn("not a number", self.csv(run))
+        self.assertEqual(self.case(self.finish(kind="single", name="fail"))["failure"]["title"], "No STAR-CCM+ license was free")
+
+    def test_two_parameter_continuation_fills_the_results_table(self):
+        run = self.finish(kind="continuation", beta_start=0, beta_end=3, beta_step=1, outer_name="alpha", outer_start=0, outer_end=5, outer_step=5)
+        lines = self.csv(run).splitlines()
+        self.assertEqual(lines[0].split(",")[:5], ["case", "status", "alpha", "Beta", "point_status"])
+        self.assertEqual(len(lines), 9)
+
+    def test_unchanged_curves_are_not_sent_twice(self):
+        run = self.finish(kind="single", iterations=600)
+        version = self.case(run)["plots"]["version"]
+        self.assertEqual(self.case(run, have=version)["plots"], {"version": version, "same": True})
+
+
+if __name__ == "__main__":
+    unittest.main()

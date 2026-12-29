@@ -1,7 +1,7 @@
 """Starts Pace: a small web server on this computer, opened in the browser.
 
     python pace.py              the normal way to start it
-    python pace.py --practice   connect to the practice PACE instead of the real one
+    python pace.py --practice   rehearse on a pretend PACE on this computer; nothing is sent anywhere
 """
 import argparse
 import http.client
@@ -65,7 +65,7 @@ def already_running(file):
 
 def main():
     parser = argparse.ArgumentParser(description="Start Pace.")
-    parser.add_argument("--practice", nargs="?", type=int, const=2222, metavar="PORT", help="use the practice PACE on this port (2222)")
+    parser.add_argument("--practice", action="store_true", help="rehearse on a pretend PACE on this computer")
     parser.add_argument("--port", type=int, default=0, help="use a fixed port instead of any free one")
     parser.add_argument("--no-browser", action="store_true", help="print the address instead of opening it")
     parser.add_argument("--data", default=str(DATA), help=argparse.SUPPRESS)

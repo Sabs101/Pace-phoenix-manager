@@ -1,8 +1,4 @@
-"""The PACE engine: job scripts, STAR-CCM+ macros and log parsing.
-
-Moved out of app.py unchanged, so the new app and the original one build the same
-scripts. The only edit is where the bundled RBV scripts are found (rbv_file).
-"""
+"""The PACE engine: job scripts, STAR-CCM+ macros and log parsing."""
 import math
 import re
 from functools import lru_cache
@@ -10,24 +6,19 @@ from pathlib import Path
 
 import pandas as pd
 
-RBV_DIR = Path(__file__).resolve().parent.parent / "rbv_scripts"
+JOBS = Path(__file__).resolve().parent / "jobs"          # everything that is sent to PACE as a file
 
-MESH_JAVA = r"""package macro;
+MESH_JAVA = """package macro;
 
 import star.common.*;
 import star.meshing.*;
 
 public class mesh extends StarMacro {
-
   public void execute() {
-    Simulation simulation_0 = getActiveSimulation();
-    MeshPipelineController meshPipelineController_0 =
-      simulation_0.get(MeshPipelineController.class);
-    meshPipelineController_0.generateVolumeMesh();
+    getActiveSimulation().get(MeshPipelineController.class).generateVolumeMesh();
   }
 }
 """
-
 
 SOLVER_CONTROLS_JAVA = r"""package macro;
 
@@ -571,42 +562,7 @@ TRY=1
 FINISHED=0
 CRASHED=0
 
-# PACE_SHARED_MACHINEFILE_V1
-# Keep the hostname list on shared scratch, not a compute node's local /tmp.
-pace_make_machinefile() {
-  # PACE_SLURM_MEMORY_V1
-  # CPU jobs request --mem-per-cpu. A nested sbatch can inherit a watcher's
-  # per-node memory variable; keep the allocated CPU setting, not the stale one.
-  # If Slurm supplied only a per-node allocation, retain it. Never change SBATCH
-  # requests or the actual allocation.
-  if [ -n "${SLURM_MEM_PER_CPU:-}" ]; then
-    unset SLURM_MEM_PER_NODE SLURM_MEM_PER_GPU
-  else
-    unset SLURM_MEM_PER_CPU SLURM_MEM_PER_GPU
-  fi
-  local expected="${SLURM_NTASKS:-}" 
-  if ! [[ "$expected" =~ ^[1-9][0-9]*$ ]]; then
-    echo "ERROR: invalid SLURM_NTASKS; cannot build machinefile" >&2
-    return 1
-  fi
-  MACHINEFILE=$(mktemp "$(pwd -P)/.pace_machinefile.${SLURM_JOB_ID}.${SLURM_RESTART_COUNT:-0}.XXXXXX") || {
-    echo "ERROR: cannot create shared machinefile in the case directory" >&2; return 1;
-  }
-  if ! (set -o pipefail; timeout 120 srun --ntasks="$expected" -l /bin/hostname |
-       LC_ALL=C sort -n | awk -v expected="$expected" '
-         NF != 2 || $1 != (NR-1) ":" || $2 !~ /^[A-Za-z0-9_.-]+$/ { bad=1 }
-         { print $2 }
-         END { if (bad || NR != expected) exit 1 }
-       ' > "$MACHINEFILE"); then
-    echo "ERROR: machinefile generation failed; expected $expected Slurm ranks" >&2
-    rm -f -- "$MACHINEFILE"
-    return 1
-  fi
-  NP=$(wc -l < "$MACHINEFILE")
-  echo "Shared machinefile: $MACHINEFILE ($NP ranks)"
-}
-pace_cleanup_machinefile() { [ -z "${MACHINEFILE:-}" ] || rm -f -- "$MACHINEFILE"; }
-trap pace_cleanup_machinefile EXIT
+@@MACHINEFILE@@
 
 while [ "${TRY}" -le "${MAX_TRIES}" ]; do
   echo "=== STAR-CCM+ attempt ${TRY} of ${MAX_TRIES} (restart ${RC}) at $(date) ==="
@@ -667,22 +623,21 @@ def clean_folder_name(s):
     return s or "Results"
 
 
-def rbv_file(name):
-    return (RBV_DIR / name).read_text(encoding="utf-8")
+@lru_cache(maxsize=None)
+def job_file(name):
+    return MESH_JAVA if name == "mesh.java" else (JOBS / name).read_text(encoding="utf-8").replace("\r\n", "\n")
 
 
-def rbv_default_stages():
-    """(alpha, iterations, qcr) per stage, read from the bundled run.java."""
-    src = rbv_file("run.java")
-    def arr(name):
-        return [x.strip() for x in re.search(name + r"\s*=\s*\{([^}]*)\}", src).group(1).split(",")]
-    return list(zip([float(a) for a in arr("STAGE_ALPHA")], [int(i) for i in arr("STAGE_ITERS")],
-                    [q == "true" for q in arr("STAGE_QCR")]))
+def machinefile_block():
+    """The shell lines that list the job's computers for STAR-CCM+, shared by all three job scripts."""
+    text = job_file("run.sbatch")
+    start, end = text.index("# PACE_SHARED_MACHINEFILE_V1"), "trap pace_cleanup_machinefile EXIT\n"
+    return text[start:text.index(end, start) + len(end)]
 
 
 def build_rbv_run(stages, parameter="alpha", switch_model=True):
     """run.java with the stage schedule replaced by the one chosen in the app."""
-    src = rbv_file("run.java")
+    src = job_file("run.java")
     src = src.replace('ALPHA_PARAM = "alpha";', 'ALPHA_PARAM = "' + java_str(parameter) + '";', 1)
     src = src.replace("SWITCH_MODEL = true;", "SWITCH_MODEL = " + ("true" if switch_model else "false") + ";", 1)
     vals = {"STAGE_ALPHA": ", ".join(repr(float(a)) for a, _, _ in stages),
@@ -695,17 +650,26 @@ def build_rbv_run(stages, parameter="alpha", switch_model=True):
     return src
 
 
-def build_rbv_main(solver_controls=False):
+def build_rbv_main(solver_controls=False, custom_macros=None):
     """Akash's mainScript.java. With solver_controls, it plays SolverControls.java (the CFL chosen
-    in the app) once, after meshing and before the staged run. A resumed case skips it: the
-    autosave already holds the setting."""
-    src = rbv_file("mainScript.java")
-    if not solver_controls:
-        return src
+    in the app) once, after meshing and before the staged run. Selected team macros run at the
+    same pre-solve point on a fresh case; a resumed case keeps the settings in its autosave."""
+    src = job_file("mainScript.java")
     old = '      play("mesh.java");\n    }\n'
     if src.count(old) != 1:
         raise ValueError("mainScript.java: could not find where the mesh is built")
-    return src.replace(old, '      play("mesh.java");\n      play("SolverControls.java");   // the CFL chosen in the Pace app\n    }\n')
+    replacement = '      play("mesh.java");\n'
+    if solver_controls:
+        replacement += '      play("SolverControls.java");   // the CFL chosen in the Pace app\n'
+    replacement += '    }\n'
+    src = src.replace(old, replacement, 1)
+    if custom_macros:
+        calls = "\n".join('      play("' + java_str(name) + '");' for name in custom_macros)
+        marker = '    stage(dir, "solving");'
+        if src.count(marker) != 1:
+            raise ValueError("mainScript.java: could not find the pre-solve hook")
+        src = src.replace(marker, '    if (!resuming) {\n' + calls + '\n    }\n\n' + marker, 1)
+    return src
 
 
 def build_rbv_sbatch(job, account, nodes, ntasks, mem, walltime, qos, array, email, module):
@@ -715,7 +679,7 @@ def build_rbv_sbatch(job, account, nodes, ntasks, mem, walltime, qos, array, ema
             "output": "case_%a/slurm-%A_%a.out", "mail-user": email}
     out = re.sub(r"^#SBATCH --([a-z-]+)=.*$",
                  lambda m: f"#SBATCH --{m.group(1)}={sets[m.group(1)]}" if m.group(1) in sets else m.group(0),
-                 rbv_file("slurmSubmitJob_aoasweep.sh"), flags=re.M)
+                 job_file("rbv_run.sbatch").replace("@@MACHINEFILE@@\n", machinefile_block()), flags=re.M)
     out = out.replace("${SLURM_SUBMIT_DIR}/Results/case_", "${SLURM_SUBMIT_DIR}/case_")
     out = re.sub(r"^module load starccmplus/\S+", "module load " + module, out, flags=re.M)
     out = out.replace("\r\n", "\n")
@@ -730,68 +694,6 @@ CLEAN_SUBMIT_ENV = """# PACE_CLEAN_SUBMIT_V1
 # another allocation. Respect the next job's own SBATCH directives.
 unset SLURM_MEM_PER_CPU SLURM_MEM_PER_GPU SLURM_MEM_PER_NODE
 unset SBATCH_MEM SBATCH_MEM_PER_CPU SBATCH_MEM_PER_GPU SBATCH_MEM_PER_NODE"""
-
-
-def build_rbv_recovery_script():
-    return r'''#!/bin/bash
-set -eu
-cd "$SLURM_SUBMIT_DIR"
-parent=$1
-case_id=$2
-case_dir="case_$case_id"
-exec 9>"$case_dir/.pace_recovery.lock"
-flock -n 9 || exit 0
-for attempt in $(seq 1 12); do
-  state=$(sacct -X -n -P -j "$parent" -o JobID,State | awk -F'|' -v id="$parent" '$1==id {print $2; exit}')
-  state=${state%% *}; state=${state%+}
-  case "$state" in PREEMPTED|TIMEOUT|NODE_FAIL|COMPLETED|FAILED|CANCELLED|OUT_OF_MEMORY) break;; esac
-  sleep 10
-done
-case "$state" in PREEMPTED|TIMEOUT|NODE_FAIL) ;; *) echo "No recovery for $parent: $state"; exit 0;; esac
-[ ! -f "$case_dir/case_finished.flag" ] || exit 0
-for d in "$PWD" "$(dirname "$PWD")"; do
-  for id in "$parent" "${parent%%_*}"; do
-    [ ! -e "$d/.pace_stop_$id" ] || exit 0
-  done
-  if [ -e "$d/.pace_stop_all" ] && [ "$d/.pace_stop_all" -nt "$case_dir/.pace_recovery_start" ]; then exit 0; fi
-done
-n=$(cat "$case_dir/resubmit_count" 2>/dev/null || echo 0)
-[[ "$n" =~ ^[0-9]+$ ]] || exit 1
-[ "$n" -lt 10 ] || { echo "Retry limit reached"; exit 0; }
-# Require a nonempty autosave rather than silently remeshing.
-find "$case_dir" -maxdepth 1 -name '*@*.sim' -type f -size +0c -print -quit | grep -q . || { echo "No usable autosave; manual recovery required"; exit 0; }
-# Refuse to submit if a solver task for this case is already active.
-queue=$(squeue -h -r -u "$USER" -o '%i|%Z|%j') || exit 1
-if printf '%s\n' "$queue" | awk -F'|' -v d="$PWD" -v c="$case_id" '$2==d && $3!="pace-rbv-recovery" && $1 ~ ("_" c "$") {found=1} END {exit !found}'; then exit 0; fi
-@@CLEAN_SUBMIT_ENV@@
-new=$(sbatch --parsable --array="$case_id" rbv_run.sbatch)
-new=${new%%;*}
-printf '%s\n' "$((n+1))" > "$case_dir/resubmit_count"
-echo "Recovery $((n+1))/10: $parent -> ${new}_$case_id"
-# Register next independent watcher before leaving this allocation.
-sbatch --dependency="afterany:${new}_$case_id" --array="$case_id" rbv_recovery.sbatch "${new}_$case_id" "$case_id"
-'''.replace("@@CLEAN_SUBMIT_ENV@@", CLEAN_SUBMIT_ENV)
-
-
-def parse_array_range(spec):
-    """'0-53%4' / '0,3,5-7' -> sorted list of case indices."""
-    core = spec.split("%")[0].strip()
-    idx = set()
-    for part in core.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "-" in part:
-            a, b = part.split("-", 1)
-            a, b = int(a), int(b)
-            if b < a:
-                raise ValueError("range end is smaller than start")
-            idx.update(range(a, b + 1))
-        else:
-            idx.add(int(part))
-    if not idx:
-        raise ValueError("empty array range")
-    return sorted(idx)
 
 
 def patch_hardcopy(src):
@@ -850,7 +752,7 @@ def build_save_plots(names, width, height):
 
 
 def build_beta_continuation(param, beta_end, d_beta, monitors, chunk, window, min_iters, max_iters,
-                            rel_tol, abs_tol, stop_on_fail, save_ckpt, save_each, plots, w, h, prefix, outer=None, fixed=False, start=None, cfl_mode="Simulation settings", cfl_limit=100.0):
+                            rel_tol, abs_tol, stop_on_fail, save_ckpt, save_each, plots, w, h, prefix, outer=None, fixed=False, start=None, fixed_cfl=None):
     q = lambda names: ", ".join(f'"{java_str(n)}"' for n in names)
     jb = lambda b: "true" if b else "false"
     vals = {
@@ -932,63 +834,23 @@ def build_beta_continuation(param, beta_end, d_beta, monitors, chunk, window, mi
 '''.replace("@@TARGETS@@", ",".join(map(str,targets))) + out[b:]
         out = out.replace('          checkpoint(sim);','          checkpoint(sim);\n          try { ready.createNewFile(); } catch (IOException ex) { throw new RuntimeException(ex); }')
         out = out.replace('sim.println("BetaContinuation: WARNING checkpoint rename failed; temp file kept at " + tmp.getAbsolutePath());','throw new RuntimeException("Checkpoint rename failed");')
-    if cfl_mode != "Simulation settings":
+    if fixed_cfl is not None:
         code = r'''      star.coupledflow.CoupledImplicitSolver solver = (star.coupledflow.CoupledImplicitSolver) sim.getSolverManager().getSolver(star.coupledflow.CoupledImplicitSolver.class);
       star.coupledflow.CourantNumberController controller = solver.getCourantNumberController();
-'''
-        if cfl_mode == "Fixed CFL":
-            code += r'''      controller.getCourantNumberControlOption().setSelected(star.coupledflow.CourantNumberControlOption.Type.CONSTANT_CFL);
+      controller.getCourantNumberControlOption().setSelected(star.coupledflow.CourantNumberControlOption.Type.CONSTANT_CFL);
       star.coupledflow.ConstantCourantNumberControl fixedControl = (star.coupledflow.ConstantCourantNumberControl)controller.getCourantNumberControl();
       fixedControl.getCFLQuantity().setValue(@@LIMIT@@);
       double actualCfl = fixedControl.getCFLQuantity().getValue();
       if (Math.abs(actualCfl-@@LIMIT@@)>1e-8 || !Double.isFinite(actualCfl)) throw new RuntimeException("Fixed CFL readback mismatch: " + actualCfl);
       sim.println("Verified fixed CFL: " + actualCfl);
 '''
-        else:
-            code += r'''      try {
-        Object control = controller.getCourantNumberControl();
-        sim.println("CFL control class: " + control.getClass().getName());
-        if (!control.getClass().getSimpleName().toLowerCase(Locale.US).contains("automatic")) throw new RuntimeException("Checkpoint must use Automatic CFL");
-        boolean applied = false;
-        for (java.lang.reflect.Method getter : control.getClass().getMethods()) {
-          String n = getter.getName().toLowerCase(Locale.US);
-          if (getter.getParameterCount()!=0 || !n.startsWith("get") || !(n.contains("max") && (n.contains("cfl") || n.contains("courant")))) continue;
-          sim.println("CFL candidate: " + getter.toGenericString());
-          try {
-            Object q = getter.invoke(control);
-            if (q instanceof Number) {
-              java.lang.reflect.Method setter = control.getClass().getMethod("set"+getter.getName().substring(3), double.class);
-              setter.invoke(control, @@LIMIT@@);
-              q = getter.invoke(control);
-            } else {
-              q.getClass().getMethod("setValue", double.class).invoke(q, @@LIMIT@@);
-              q = q.getClass().getMethod("getValue").invoke(q);
-            }
-            if (!(q instanceof Number) || !Double.isFinite(((Number)q).doubleValue()) || Math.abs(((Number)q).doubleValue()-@@LIMIT@@)>1e-8) throw new RuntimeException("CFL readback mismatch: " + q);
-            sim.println("Verified automatic maximum CFL: " + q);
-            applied=true; break;
-          } catch (Exception candidateError) { sim.println("CFL candidate failed: " + candidateError); }
-        }
-        if (!applied) {
-          for (java.lang.reflect.Method m : control.getClass().getMethods()) {
-            String n=m.getName().toLowerCase(Locale.US);
-            if (n.contains("cfl") || n.contains("courant") || n.contains("max")) sim.println("CFL API: " + m.toGenericString());
-          }
-          throw new RuntimeException("Automatic maximum CFL not verified; use Fixed CFL or recorded STAR macro");
-        }
-      } catch (Exception ex) {
-        sim.println("CFL override failed: " + ex);
-        for (Throwable cause=ex.getCause(); cause!=null; cause=cause.getCause()) sim.println("CFL cause: " + cause);
-        throw new RuntimeException("CFL override failed", ex);
-      }
-'''
-        out = out.replace('      List<double[]> hist',code.replace('@@LIMIT@@',repr(float(cfl_limit)))+'      sim.println("Continuation CFL override: '+str(float(cfl_limit))+'");\n      List<double[]> hist',1)
+        out = out.replace('      List<double[]> hist',code.replace('@@LIMIT@@',repr(float(fixed_cfl)))+'      sim.println("Continuation CFL override: '+str(float(fixed_cfl))+'");\n      List<double[]> hist',1)
     out = out.replace('sim.println("BetaContinuation: WARNING checkpoint rename failed; temp file kept at " + tmp.getAbsolutePath());', 'throw new RuntimeException("Checkpoint rename failed");')
     return out
 
 
-def build_sbatch(cfg, template=None):
-    out = template or SBATCH_TEMPLATE
+def build_sbatch(cfg, template):
+    out = template.replace("@@MACHINEFILE@@\n", machinefile_block())
     for k, v in cfg.items():
         out = out.replace(f"@@{k}@@", str(v))
     return out
@@ -1007,6 +869,32 @@ def parse_reports(text):
             except ValueError:
                 out[parts[0]] = None
     return out
+
+
+def parse_points(text, spec):
+    """beta_results.csv from a continuation run as {columns, rows}, under the .sim's own parameter names.
+
+    A restarted case can solve an angle twice, so the last row for each operating point wins."""
+    lines = [l.split(",") for l in text.splitlines() if l.strip()]
+    if len(lines) < 2 or "beta" not in lines[0]:
+        return None
+    header, at = lines[0], lines[0].index("status")
+    names = {"outer": spec.get("outer_name") or "outer", "beta": spec.get("beta_name") or "beta", "status": "point_status"}
+    points = {}
+    for cells in lines[1:]:
+        if len(cells) != len(header):
+            continue
+        row = []
+        for i, cell in enumerate(cells):
+            try:
+                value = float(cell)
+                row.append(cell if i == at else value if math.isfinite(value) else None)
+            except ValueError:
+                row.append(cell if i == at else None)
+        key = tuple(cells[:at])
+        points.pop(key, None)
+        points[key] = row
+    return {"columns": [names.get(c, c) if i <= at else c for i, c in enumerate(header)], "rows": list(points.values())} if points else None
 
 
 RESIDUAL_PARSER_VERSION = 4
@@ -1054,7 +942,8 @@ def parse_residual_log(text):
         if not header or not toks[0].isdigit():
             continue
         try:
-            nums = [float(v) for v in toks[1:]]
+            # A blank means "not logged"; keep a printed NaN apart from that, as infinity.
+            nums = [v if math.isfinite(v) else math.inf for v in map(float, toks[1:])]
         except ValueError:
             continue
         if cols is None:
@@ -1174,9 +1063,3 @@ def is_solver_residual(name):
         "solidenergy", "fluidenergy", "transitionintermittency",
         "transitionretheta", "intermittency", "retheta", "sa", "spalartallmaras",
     }
-
-
-@lru_cache(maxsize=512)
-def monitor_label(name):
-    label = str(name).strip()
-    return label if label.lower().endswith(" monitor") else label + " Monitor"

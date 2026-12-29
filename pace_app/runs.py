@@ -28,11 +28,12 @@ FOLDER = r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*"          # a folder inside scratc
 KINDS = ("single", "sweep", "mesh", "rbv", "continuation")
 
 DEFAULTS = {
-    "kind": "single", "name": "", "sim": "", "folder": RUNS, "iterations": 1000, "mesh": True, "columns": [], "rows": [], "planned": [],
+    "kind": "single", "name": "", "sim": "", "folder": RUNS, "iterations": 1000, "use_file_stopping": False, "mesh": True, "columns": [], "rows": [], "planned": [],
     "queue": "embers", "hours": 7, "account": "paceship-rbp", "email": "",
     "nodes": 1, "cores": 24, "memory": 7500, "at_once": 4, "module": "starccmplus/20.02",
     "cfl": "file", "cfl_value": 50.0, "cfl_ramp": 200,
     "save_plots": True, "plots": "", "reports": "", "scene_macro": False,
+    "custom_scripts": {}, "custom_macros": [],
     "stages": [], "stage_parameter": "", "stage_switch_model": False,
     "beta_name": "Beta", "beta_start": None, "beta_end": 10.0, "beta_step": 1.0,
     "beta_min": 800, "beta_max": 2000, "beta_fixed": False, "beta_keep": False,
@@ -46,11 +47,63 @@ def read_spec(data):
     spec = dict(DEFAULTS)
     data = data or {}
     spec.update({k: v for k, v in data.items() if k in DEFAULTS and v is not None})
+    # Imported team files are data, never extracted or executed during import.
+    # Selected Java macros are run by the managed macro at the pre-solve hook.
+    raw_scripts = spec.get("custom_scripts", {})
+    if not isinstance(raw_scripts, dict) or len(raw_scripts) > 100:
+        raise PaceError("The custom script bundle is invalid", "Import fewer than 100 text files.", code="field", detail="custom_scripts")
+    custom_scripts = {}
+    total_script_bytes = 0
+    for raw_name, content in raw_scripts.items():
+        if not isinstance(raw_name, str) or not isinstance(content, str):
+            raise PaceError("A custom script file is invalid", code="field", detail="custom_scripts")
+        name = raw_name.replace("\\", "/")
+        parts = name.split("/")
+        if (not name or len(name) > 240 or name.startswith("/") or any(p in ("", ".", "..") for p in parts)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", name)
+                or Path(name).suffix.lower() not in (".java", ".sh", ".bash", ".py", ".m", ".r", ".ps1", ".bat", ".cmd", ".csv", ".properties", ".json", ".txt")):
+            raise PaceError("A custom script file name is invalid", "Use plain text Java, shell, Python, MATLAB, R, CSV or properties files.", code="field", detail="custom_scripts")
+        if "\x00" in content:
+            raise PaceError("A custom script contains binary data", code="field", detail="custom_scripts")
+        size = len(content.encode("utf-8"))
+        if size > 1024 * 1024:
+            raise PaceError("A custom script is too large", "Each imported text file must be 1 MB or smaller.", code="field", detail="custom_scripts")
+        total_script_bytes += size
+        if total_script_bytes > 2 * 1024 * 1024:
+            raise PaceError("The custom script bundle is too large", "Keep the total imported text below 2 MB.", code="field", detail="custom_scripts")
+        if name in custom_scripts:
+            raise PaceError("The custom script bundle contains duplicate paths", name, code="field", detail="custom_scripts")
+        custom_scripts[name] = content.replace("\r\n", "\n").replace("\r", "\n")
+    raw_macros = spec.get("custom_macros", [])
+    if not isinstance(raw_macros, list) or len(raw_macros) > 30 or any(not isinstance(x, str) for x in raw_macros):
+        raise PaceError("The selected custom macros are invalid", code="field", detail="custom_macros")
+    custom_macros = []
+    reserved_macro_classes = {"PaceCase", "SavePlots", "BetaContinuation", "mainScript", "run", "mesh",
+                              "UpdateParamsaoasweep", "ExportReportsParams", "hardcopyPlots"}
+    for macro in raw_macros:
+        macro = macro.replace("\\", "/")
+        source = custom_scripts.get(macro)
+        stem = Path(macro).stem if isinstance(macro, str) else ""
+        if (not source or len(macro) > 240 or not macro.lower().endswith(".java") or stem in reserved_macro_classes
+                or not re.search(r"\bclass\s+" + re.escape(stem) + r"\s+extends\s+StarMacro\b", source)):
+            raise PaceError("A selected custom macro is not a runnable STAR-CCM+ macro", str(macro), code="field", detail="custom_macros")
+        if stem == "SolverControls" and spec.get("cfl", "file") != "file":
+            raise PaceError("This preset already generates SolverControls.java", "Keep CFL set to the simulation file to use your custom SolverControls macro, or rename the custom macro.", code="field", detail="custom_macros")
+        if macro not in custom_macros:
+            custom_macros.append(macro)
+    spec["custom_scripts"], spec["custom_macros"] = custom_scripts, custom_macros
     # The browser sends null when a person clears a numeric input. Missing
     # keys still get defaults (e.g. older presets), but a blank active field
     # is not a request to silently choose a different simulation resource.
+    if not isinstance(spec["use_file_stopping"], bool):
+        raise PaceError("Choose whether to use stopping criteria from the simulation", code="field", detail="use_file_stopping")
+    if spec["kind"] not in ("single", "sweep"):
+        spec["use_file_stopping"] = False
+    if spec["use_file_stopping"]:
+        # Fixed iteration count is not applicable to STAR's native run() mode.
+        spec["iterations"] = DEFAULTS["iterations"]
     required_numbers = {"hours", "nodes", "cores", "memory"}
-    if spec["kind"] in ("single", "sweep"):
+    if spec["kind"] in ("single", "sweep") and not spec["use_file_stopping"]:
         required_numbers.add("iterations")
     if spec["kind"] in ("sweep", "rbv"):
         required_numbers.add("at_once")
@@ -82,6 +135,10 @@ def read_spec(data):
 
     if spec["kind"] not in KINDS:
         raise PaceError("Choose what to run", code="field", detail="kind")
+    if spec["kind"] == "continuation" and custom_macros:
+        raise PaceError("Custom macros aren't supported in sideslip continuation", "Use a single run, parameter sweep or staged sweep for custom pre-solve macros.", code="field", detail="custom_macros")
+    if spec["kind"] == "mesh" and custom_macros:
+        raise PaceError("Custom macros don't run in mesh-only jobs", "Choose a solve run type to execute custom pre-solve macros.", code="field", detail="custom_macros")
     spec["name"] = " ".join(str(spec["name"]).split())[:60]
     if not spec["name"]:
         raise PaceError("Give the run a name", "Something you'll recognize later, like Kestrel alpha 12.",
@@ -105,6 +162,9 @@ def read_spec(data):
         raise PaceError("Choose a queue", code="field", detail="queue")
     if spec["cfl"] not in ("file", "ramp", "fixed"):
         spec["cfl"] = "file"
+    if spec["kind"] == "continuation" and spec["cfl"] == "ramp":
+        raise PaceError("Sideslip continuation can't ramp the CFL number",
+                        "Choose the file's own CFL or a fixed value.", code="field", detail="cfl")
     for key, label in (("account", "Account"), ("module", "STAR-CCM+ version")):
         spec[key] = str(spec[key]).strip()
         if not re.fullmatch(r"[A-Za-z0-9_./-]+", spec[key]):
@@ -240,6 +300,18 @@ def _fill(text, values):
     return text
 
 
+def build_watcher(spec, cases, script, watcher, header=None):
+    """The helper job that sends an interrupted case back in. header keeps an older run's own #SBATCH lines."""
+    free = spec["queue"] == "embers"
+    header = header or "\n".join(["#!/bin/bash", f"#SBATCH --job-name={'pace-rbv-recovery' if watcher.startswith('rbv') else 'pace-recover'}",
+                                  f"#SBATCH --account={spec['account']}", f"#SBATCH --qos={spec['queue']}", "#SBATCH --nodes=1", "#SBATCH --ntasks=1",
+                                  "#SBATCH --mem=256M", "#SBATCH --time=00:10:00", "#SBATCH --requeue", "#SBATCH --output=case_%a/recovery-%A_%a.out"])
+    # Paid time is the team's money, so the app resubmits far fewer times there.
+    return _fill(header + "\n" + engine.job_file("recover.sbatch"), {
+        "SCRIPT": script, "WATCHER": watcher, "AT_ONCE": max(1, min(spec["at_once"], cases)), "NEEDS_SAVE": int(script == "rbv_run.sbatch"),
+        "STUCK": 10 if free else 2, "TRIES": 100 if free else 2, "CLEAN_SUBMIT_ENV": engine.CLEAN_SUBMIT_ENV})
+
+
 def build_files(spec, scene_macro=None):
     """{file name: text} for the run folder, plus the names of the job and recovery scripts."""
     cases = case_numbers(spec)
@@ -247,23 +319,21 @@ def build_files(spec, scene_macro=None):
     walltime = f"{spec['hours']}:00:00"
     array = f"0-{len(cases) - 1}%{spec['at_once']}"
     table = ("ID," + ",".join(spec["columns"]) + "\n" + "".join(f"{i}," + ",".join(r) + "\n" for i, r in enumerate(spec["rows"]))) if spec["kind"] in ("sweep", "rbv") else ""
-    watcher = ("#!/bin/bash\n#SBATCH --job-name={name}\n#SBATCH --account=" + spec["account"] + "\n#SBATCH --qos=" + spec["queue"] +
-               "\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --mem=256M\n#SBATCH --time=00:05:00\n"
-               "#SBATCH --output=case_%a/recovery-%A_%a.out\n")
-    recovery = _upgrade_watcher(engine.build_rbv_recovery_script().split("\n", 1)[1])
     files = {}
+    custom_files = {f"team_scripts/{name}": content for name, content in spec.get("custom_scripts", {}).items()}
+    custom_macros = [f"team_scripts/{name}" for name in spec.get("custom_macros", [])]
 
     if spec["kind"] == "rbv":
         for name in engine.RBV_MACROS:
-            files[name] = engine.build_rbv_run(spec["stages"], spec["stage_parameter"], spec["stage_switch_model"]) if name == "run.java" else engine.rbv_file(name)
-        files["mainScript.java"] = engine.build_rbv_main(spec["cfl"] != "file")
+            files[name] = engine.build_rbv_run(spec["stages"], spec["stage_parameter"], spec["stage_switch_model"]) if name == "run.java" else engine.job_file(name)
+        files["mainScript.java"] = engine.build_rbv_main(spec["cfl"] != "file", custom_macros)
+        files.update(custom_files)
         if spec["cfl"] != "file":
             files["SolverControls.java"] = engine.build_solver_controls(spec["cfl_value"], spec["cfl"] == "ramp", spec["cfl_ramp"])
         files["userParamsSweep.csv"] = table
         files["rbv_run.sbatch"] = engine.build_rbv_sbatch(job, spec["account"], spec["nodes"], spec["cores"], spec["memory"],
                                                           walltime, spec["queue"], array, spec["email"], spec["module"])
-        tries = 10 if spec["queue"] == "embers" else 2
-        files["rbv_recovery.sbatch"] = watcher.format(name="pace-rbv-recovery") + recovery.replace('"$n" -lt 10', f'"$n" -lt {tries}').replace("/10:", f"/{tries}:")
+        files["rbv_recovery.sbatch"] = build_watcher(spec, len(cases), "rbv_run.sbatch", "rbv_recovery.sbatch")
         return files, "rbv_run.sbatch", "rbv_recovery.sbatch"
 
     if spec["kind"] == "continuation":
@@ -275,7 +345,7 @@ def build_files(spec, scene_macro=None):
                 spec["beta_name"], spec["beta_end"], spec["beta_step"], [], 25, 6, spec["beta_min"], spec["beta_max"], 0.01, 1e-5,
                 True, True, spec["beta_keep"], engine.parse_names(spec["plots"]) or ["*"], 1600, 900, "case", outer,
                 fixed=spec["beta_fixed"], start=None if outer else spec["beta_start"],
-                cfl_mode="Simulation settings" if spec["cfl"] == "file" else "Fixed CFL", cfl_limit=spec["cfl_value"])
+                fixed_cfl=spec["cfl_value"] if spec["cfl"] == "fixed" else None)
         except ValueError as exc:
             raise PaceError(str(exc), code="field", detail="beta_end") from exc
         script = engine.build_sbatch({
@@ -287,37 +357,44 @@ def build_files(spec, scene_macro=None):
         script = script.replace("#SBATCH --requeue", f"#SBATCH --requeue\n#SBATCH --array={array}\n#SBATCH --output=case_%a/slurm-%A_%a.out")
         script = script.replace(f"module load {spec['module']}", f"module load {spec['module']}\nexport HOME=\"${{ROOT}}/.starhome\"; mkdir -p \"${{HOME}}\"")
         files["run.sbatch"] = script
+        files.update(custom_files)
         return files, "run.sbatch", None
 
     mesh_only = spec["kind"] == "mesh"
-    files["PaceCase.java"] = (HERE / "macros" / "PaceCase.java").read_text(encoding="utf-8")
+    files["PaceCase.java"] = engine.job_file("PaceCase.java")
     files["mesh.java"] = engine.MESH_JAVA
-    files["ExportReportsParams.java"] = engine.build_export_reports(engine.parse_names(spec["reports"]))
+    report_names = engine.parse_names(spec["reports"])
+    files["ExportReportsParams.java"] = (engine.job_file("ExportReportsParams.java")
+                                         if spec.get("use_file_stopping") and not report_names
+                                         else engine.build_export_reports(report_names))
     if spec["save_plots"]:
-        files["SavePlots.java"] = engine.build_save_plots(engine.parse_names(spec["plots"]) or ["*"], 1600, 900)
+        plot_names = engine.parse_names(spec["plots"])
+        if spec.get("use_file_stopping") and not plot_names:
+            # Match the team's native all-plot export, retaining its robust per-plot handling.
+            files["SavePlots.java"] = engine.job_file("hardcopyPlots.java").replace("class hardcopyPlots ", "class SavePlots ", 1)
+        else:
+            files["SavePlots.java"] = engine.build_save_plots(plot_names or ["*"], 1600, 900)
     if spec["cfl"] != "file":
         files["SolverControls.java"] = engine.build_solver_controls(spec["cfl_value"], spec["cfl"] == "ramp", spec["cfl_ramp"])
     if spec["rows"] and spec["kind"] == "sweep":
-        files["UpdateParamsaoasweep.java"] = engine.rbv_file("UpdateParamsaoasweep.java")
+        files["UpdateParamsaoasweep.java"] = engine.job_file("UpdateParamsaoasweep.java")
         files["userParamsSweep.csv"] = table
     if scene_macro:
         files["hardcopyPlots.java"] = scene_macro
     yes = lambda flag: "true" if flag else "false"
-    files["pace_case.properties"] = "".join(f"{k}={v}\n" for k, v in {
+    properties = {
         "update_parameters": yes("userParamsSweep.csv" in files), "mesh": yes(spec["mesh"] or mesh_only),
-        "iterations": 0 if mesh_only else spec["iterations"], "chunk": 10, "checkpoint_minutes": 15,
+        "iterations": 0 if mesh_only else spec["iterations"], "use_file_stopping": yes(spec.get("use_file_stopping", False)), "chunk": 10, "interruption_minutes": 120 if spec["queue"] == "embers" else 720,
         "solver_controls": yes(spec["cfl"] != "file"), "save_plots": yes(spec["save_plots"]),
-        "hardcopy_plots": yes(bool(scene_macro))}.items())
-    files["run.sbatch"] = _fill((HERE / "scripts" / "run.sbatch").read_text(encoding="utf-8"), {
+        "hardcopy_plots": yes(bool(scene_macro)), "custom_macros": ",".join(custom_macros)}
+    if spec.get("use_file_stopping"):
+        properties.pop("iterations")  # no artificial solver target
+    files["pace_case.properties"] = "".join(f"{k}={v}\n" for k, v in properties.items())
+    files["run.sbatch"] = _fill(engine.job_file("run.sbatch"), {
         "JOB": job, "ACCOUNT": spec["account"], "QOS": spec["queue"], "NODES": spec["nodes"], "NTASKS": spec["cores"],
         "MEM": spec["memory"], "WALLTIME": walltime, "ARRAY": array, "EMAIL": spec["email"], "MODULE": spec["module"]})
-    # Paid time is the team's money, so the app resubmits far fewer times there.
-    tries = 10 if spec["queue"] == "embers" else 2
-    recovery = recovery.replace("rbv_run.sbatch", "run.sbatch").replace("rbv_recovery.sbatch", "recover.sbatch")
-    recovery = recovery.replace("pace-rbv-recovery", "pace-recover").replace('"$n" -lt 10', f'"$n" -lt {tries}').replace("/10:", f"/{tries}:")
-    # Without a checkpoint the case simply starts again from the uploaded sim.
-    recovery = re.sub(r"(?m)^find \"\$case_dir\" .*No usable autosave.*\n", "", recovery)
-    files["recover.sbatch"] = watcher.format(name="pace-recover") + recovery
+    files["recover.sbatch"] = build_watcher(spec, len(cases), "run.sbatch", "recover.sbatch")
+    files.update(custom_files)
     return files, "run.sbatch", "recover.sbatch"
 
 
@@ -356,6 +433,9 @@ def check(cluster, spec):
         add("warn", "Compare these names with your .sim: " + ", ".join(spec["columns"]),
             "They must match its global parameters exactly, including capital letters. " +
             "A case with a name that doesn't match stops before meshing.")
+    if spec.get("use_file_stopping"):
+        add("warn", "Stopping criteria are taken from the .sim",
+            "Verify the Maximum Steps and convergence criteria in STAR-CCM+ before submitting. Enable STAR Auto Save for solver-progress recovery; without it, a restart uses the pre-solve checkpoint. No fixed iteration goal or ETA is available.")
     if spec["kind"] == "rbv":
         add("warn", f"Staged parameter: {spec['stage_parameter']}",
             "The same mesh is reused for every stage. Only vary parameters that do not need remeshing. Enable STAR Auto Save in your .sim before submitting." +
@@ -481,6 +561,9 @@ def submit(cluster, spec, request_id=None):
             write_text(sftp, f"{reservation}/run_id", run_id)
         files["run.json.new"] = json.dumps(manifest, indent=1)
         for name, text in files.items():
+            parent = posixpath.dirname(name)
+            if parent:
+                _make_folders(cluster, sftp, f"{base}/{leaf}/{parent}")
             write_text(sftp, f"{folder}/{name}", text)
     listed = " ".join(map(str, cases))
     setup = f"""set -e
@@ -502,7 +585,7 @@ mv run.json.new run.json
 {_submit_lines(script, watcher, cases)}
 """
     try:
-        out, err, status = cluster.run(setup, timeout=180)
+        out, err, status = cluster.run(setup, timeout=180 + 2 * len(cases))
     except Exception as exc:
         raise PaceError("PACE didn't confirm the run",
                         "It may still have started. Check Runs before submitting again. Its files have been kept.", code="unsure", detail=str(exc)[:400]) from exc
@@ -551,8 +634,11 @@ def _submit_lines(script, watcher, cases, array=""):
              'echo "job=$job"',
              f'for i in {listed}; do printf "%s\\n" "${{job}}_$i" > case_$i/.pace_last_job.new; mv -f case_$i/.pace_last_job.new case_$i/.pace_last_job; rm -f case_$i/.pace_submit_pending; done']
     if watcher:
-        lines.append(f'for i in {listed}; do if sbatch --dependency=afterany:${{job}}_$i --array=$i {shlex.quote(watcher)} ${{job}}_$i $i > /dev/null; then '
-                     'rm -f case_$i/.pace_watcher_missing; else touch case_$i/.pace_watcher_missing; echo "no watcher for case $i" >&2; fi; done')
+        # One job per case. Eight at a time, so a sweep of hundreds is registered in seconds, not minutes.
+        lines.append(f'export PACE_JOB=$job PACE_WATCHER={shlex.quote(watcher)}\n'
+                     f"printf '%s\\n' {listed} | xargs -P 8 -n 1 bash -c '"
+                     'touch "case_$1/.pace_watcher_missing"; if sbatch --dependency="afterany:${PACE_JOB}_$1" --array="$1" "$PACE_WATCHER" "${PACE_JOB}_$1" "$1" > /dev/null; then '
+                     'rm -f "case_$1/.pace_watcher_missing"; else echo "no watcher for case $1" >&2; fi\' _')
     return "\n".join(lines)
 
 
@@ -610,7 +696,7 @@ def stop(cluster, run_id, case=None):
 
 def upgrade_machinefile_script(text):
     """Patch older app-generated jobs in place, preserving macros and checkpoint logic."""
-    template = (HERE / "scripts" / "run.sbatch").read_text(encoding="utf-8")
+    template = engine.job_file("run.sbatch")
     block = template.split("# PACE_SHARED_MACHINEFILE_V1", 1)[1].split("\n\nLOG=", 1)[0]
     block = "# PACE_SHARED_MACHINEFILE_V1" + block
     pattern = r'^MACHINEFILE="\$\{TMPDIR:-/tmp\}/machinefile\.\$\{SLURM_JOB_ID\}"\n(?:[^\n]+\n)*?(?:NP=\$\(wc -l < "\$\{MACHINEFILE\}"\)|SLURM_NTASKS=\$\(wc -l < "\$MACHINEFILE"\))'
@@ -705,27 +791,11 @@ done
 """
 
 
-def _upgrade_watcher(text):
-    """Upgrade only existing compatible app watchers; preserve their retry limits."""
-    if "# PACE_CONTROL_V1" not in text:
-        text = text.replace('case "$state" in PREEMPTED|TIMEOUT|NODE_FAIL) ;; *)', 
-                            '# PACE_CONTROL_V1\nexec 7>.pace_control.lock\nflock -w 30 7 || exit 1\ncase "$state" in PREEMPTED|TIMEOUT|NODE_FAIL) ;; *)', 1)
-        text = text.replace('[ ! -f "$case_dir/case_finished.flag" ] || exit 0',
-                            '[ ! -f "$case_dir/case_finished.flag" ] || exit 0\n'
-                            '[ ! -e ".pace_stop_case_$case_id" ] || [ ! ".pace_stop_case_$case_id" -nt "$case_dir/.pace_recovery_start" ] || exit 0\n'
-                            '[ ! -e "$case_dir/.pace_submit_pending" ] || { echo "Previous submission not confirmed"; exit 0; }\n'
-                            'if [ -f "$case_dir/.pace_last_job" ] && [ "$(cat "$case_dir/.pace_last_job")" != "$parent" ]; then echo "A newer attempt already exists"; exit 0; fi', 1)
-        text = text.replace('new=$(sbatch --parsable --array="$case_id"', 'touch "$case_dir/.pace_submit_pending"\nnew=$(sbatch --parsable --array="$case_id"', 1)
-        text = text.replace('new=${new%%;*}', 'new=${new%%;*}\n'
-                            '[[ "$new" =~ ^[0-9]+$ ]] || exit 1\n'
-                            'printf "%s\\n" "${new}_$case_id" > "$case_dir/.pace_last_job.new"\n'
-                            'mv -f "$case_dir/.pace_last_job.new" "$case_dir/.pace_last_job"\n'
-                            'rm -f "$case_dir/.pace_submit_pending"', 1)
-        # The next watcher may be refused even though the solver was accepted.
-        text = re.sub(r'(?m)^(sbatch --dependency=.*)$', r'if \1; then rm -f "$case_dir/.pace_watcher_missing"; else touch "$case_dir/.pace_watcher_missing"; exit 1; fi', text, count=1)
-    if "# PACE_CLEAN_SUBMIT_V1" not in text:
-        text = text.replace('new=$(sbatch --parsable --array="$case_id"', engine.CLEAN_SUBMIT_ENV + '\nnew=$(sbatch --parsable --array="$case_id"', 1)
-    return text
+def _upgrade_watcher(text, spec, cases, script, watcher):
+    """Give a run submitted by an earlier version today's recovery logic, under its own #SBATCH lines."""
+    header = "\n".join(l for l in text.splitlines() if l.startswith(("#!", "#SBATCH")))
+    qos = re.search(r"--qos=(\S+)", header)
+    return build_watcher({"at_once": 4, **spec, "queue": qos[1] if qos else "inferno"}, cases, script, watcher, header)
 
 
 def restart(cluster, run_id, cases, changes=None, *, recover_missing=()):
@@ -803,12 +873,12 @@ def restart(cluster, run_id, cases, changes=None, *, recover_missing=()):
         if watcher:
             watcher_raw = raw_file(watcher)
             before = watcher_raw.decode("utf-8").replace("\r\n", "\n")
-            after = _upgrade_watcher(before)
+            after = _upgrade_watcher(before, spec, len(manifest["cases"]), script, watcher)
             stage(watcher, after, watcher_raw)
         manifest["spec"] = spec
         stage("run.json", json.dumps(manifest, indent=1), manifest_raw)
     # All temporary files are unique; cleanup cannot erase another attempt.
-    remove = "for i in " + " ".join(map(str, cases)) + "; do rm -f case_$i/resubmit_count; done"
+    remove = "for i in " + " ".join(map(str, cases)) + "; do rm -f case_$i/resubmit_count case_$i/.pace_progress; done"
     array = f"--array={','.join(map(str, cases))}%{spec.get('at_once', 4)}"
     cleanup = "rm -f -- " + " ".join(shlex.quote(n) for n in temp) if temp else ":"
     cleanup = "trap " + shlex.quote(cleanup) + " EXIT"
@@ -824,7 +894,7 @@ def restart(cluster, run_id, cases, changes=None, *, recover_missing=()):
                          _restart_guard(cases, all_idle, recover_missing, kind), *guards, preflight, *edits, remove, reopen,
                          _submit_lines(script, watcher, cases, array)])
     try:
-        _, err, status = cluster.run(command, timeout=180)
+        _, err, status = cluster.run(command, timeout=180 + 2 * len(cases))
     except Exception as exc:
         raise PaceError("PACE didn't confirm the restart", "Check the queue before trying again; your files are kept.", code="unsure", detail=str(exc)[:400]) from exc
     if status != 0:
@@ -858,8 +928,8 @@ def adopt(cluster, relative):
 # ---------------------------------------------------------------- status
 def fetch(cluster, run_id=""):
     """Every run (or one), with a plain status for each case."""
-    code = (HERE / "remote_status.py").read_text(encoding="utf-8")
-    out, err, status = cluster.run("python3 -c " + shlex.quote(code) + " " + shlex.quote(cluster.path(RUNS)) +
+    code = (HERE / "remote.py").read_text(encoding="utf-8")
+    out, err, status = cluster.run("python3 -c " + shlex.quote(code) + " status " + shlex.quote(cluster.path(RUNS)) +
                                    (" " + shlex.quote(run_id) if run_id else ""), timeout=90)
     try:
         data = json.loads(out.strip().splitlines()[-1])
@@ -879,9 +949,12 @@ def describe(case, run, now, queue_problem=False):
     slurm, live, stage = job.get("state", ""), job.get("live", False), case.get("stage", "")
     it, total = case.get("iteration"), case.get("iterations")
     progress = min(1.0, it / total) if it is not None and total else 0.0
+    if case.get("points_total"):
+        progress = min(1.0, case["points"] / case["points_total"])
     started = bool(stage or it is not None)
     if case.get("finished"):
-        return {"state": "finished", "label": "Finished", "progress": 1.0, "minutes_left": 0}
+        return {"state": "finished", "label": "Finished with invalid results" if case.get("invalid") else "Finished",
+                "progress": 1.0, "minutes_left": 0}
     if queue_problem and not live:
         return {"state": "unknown", "label": "Queue status unavailable", "progress": progress, "minutes_left": None}
     # sacct and squeue are separate snapshots. A job can leave squeue after
@@ -951,14 +1024,15 @@ def summarize(run):
     if total == 1:
         c = cases[0]
         return {"state": c["state"], "label": c["label"], "progress": c["progress"], "minutes_left": c["minutes_left"],
-                "counts": {"total": 1, "finished": done, "failed": failed}}
+                "invalid": int(bool(c.get("invalid"))), "counts": {"total": 1, "finished": done, "failed": failed}}
+    invalid = sum(bool(c.get("invalid")) for c in cases)
     unknown, incomplete = count("unknown"), count("incomplete")
     state = ("solving" if active else "restarting" if again else "queued" if waiting else
              "unknown" if unknown else "incomplete" if incomplete else
              "failed" if failed else "stopped" if stopped else "finished")
     parts = [f"{done} of {total} done"]
     parts += [f"{n} {word}" for n, word in ((active, "running"), (again, "restarting"), (waiting, "waiting"),
-                                            (failed, "failed"), (stopped, "stopped"), (unknown, "unconfirmed"), (incomplete, "missing results")) if n]
+                                            (failed, "failed"), (stopped, "stopped"), (unknown, "unconfirmed"), (incomplete, "missing results"), (invalid, "with invalid results")) if n]
     left = None
     times = [t for t in (_minutes((c.get("job") or {}).get("elapsed")) for c in cases if c["state"] == "finished") if t]
     if active and times:
@@ -966,7 +1040,7 @@ def summarize(run):
         each = sum(times) / len(times)
         left = round((waiting + again) * each / at_once + max([c["minutes_left"] or 0 for c in cases] + [0]))
     return {"state": state, "label": ", ".join(parts), "progress": sum(c["progress"] for c in cases) / max(1, total),
-            "minutes_left": left, "counts": {"total": total, "finished": done, "failed": failed}}
+            "minutes_left": left, "invalid": invalid, "counts": {"total": total, "finished": done, "failed": failed}}
 
 
 def human(size):
