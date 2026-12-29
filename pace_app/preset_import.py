@@ -2,7 +2,6 @@
 import csv
 import hashlib
 import io
-import json
 import re
 import stat
 import zipfile
@@ -341,29 +340,8 @@ def reread(body):
     return _run_as_written(files, PurePosixPath(folder or "."), entry)
 
 
-def shared_preset(files):
-    """A preset file a teammate saved from the app, or None."""
-    if len(files) != 1 or next(iter(files)).suffix.lower() != ".json":
-        return None
-    try:
-        saved = json.loads(next(iter(files.values())))
-        name, spec = saved["name"], saved["spec"]
-    except (ValueError, KeyError, TypeError):
-        return None
-    if not isinstance(name, str) or not isinstance(spec, dict):
-        return None
-    spec = validate_spec({k: v for k, v in spec.items() if k in runs.DEFAULTS})
-    own = spec.get("custom_scripts") or {}
-    return {"folder": "Shared preset", "name": name[:60], "job_name": "", "spec": spec, "macro_candidates": spec.get("custom_macros", []),
-            "entry": spec.get("entry", ""), "description": str(saved.get("description", ""))[:200], "options": [], "unclear": False, "notes": [],
-            "found": scripts.settings_found(own), "changed": scripts.changed(own)}
-
-
 def inspect_files(files, skipped=None):
     skipped = skipped or {}
-    shared = shared_preset(files)
-    if shared:
-        return {"candidates": [shared], "rejected": []}
     # A package is the highest folder that holds something runnable, with everything below it. If the
     # macros sit in one place and the job script in another, they still belong together.
     def tops(paths):

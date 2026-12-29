@@ -1013,14 +1013,6 @@ def reread_package(app, s, request, body):
     return preset_import.reread(body)
 
 
-def share_preset(app, s, request, body):
-    """A preset as one file, to send to a teammate. They bring it in with Import."""
-    preset_id = request.path_params["id"]
-    path = PRESETS / f"{preset_id}.json"
-    if not re.fullmatch(r"[a-zA-Z0-9_-]+", preset_id) or not path.is_file() or path.is_symlink():
-        raise PaceError("That preset no longer exists")
-    return Response(path.read_bytes(), media_type="application/json", headers={"Content-Disposition": f'attachment; filename="{preset_id}.json"'})
-
 
 def quit_app(app, s, request, body):
     disconnect(app, s, request, body)
@@ -1075,6 +1067,5 @@ def build(app):
         r("/presets", list_presets), r("/presets", save_preset, "POST"),
         r("/presets/delete", delete_preset, "POST"), r("/presets/import-package", import_preset_package, "POST"),
         r("/presets/import-folder", import_preset_folder, "POST"), r("/presets/reread", reread_package, "POST"),
-        r("/presets/{id}/share", share_preset),
         Mount("/static", FreshFiles(directory=HERE / "static")),
     ])

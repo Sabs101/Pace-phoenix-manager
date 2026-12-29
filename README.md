@@ -37,13 +37,12 @@ Jobs run on Phoenix and continue after the local application is closed. Login cr
 
 ## Team presets
 
-- **Import a preset** (or drop files on the page) accepts any scripts: a ZIP, loose files, or a preset a teammate shared. **Import a folder** does the same for a folder. Pace saves the files and runs them exactly as written.
+- **Import a preset** (or drop files on the page) accepts any scripts: a ZIP or loose files. **Import a folder** does the same for a folder. Pace saves the files and runs them exactly as written.
 - Something has to start the rest: a STAR-CCM+ macro, a shell or Slurm script, or a Python script. Pace usually finds it, and asks if it can't tell. You can change it under **Starts with**.
 - The review screen shows which scripts your team changed, the settings found in them, and anything that needs attention. A new macro that nothing starts runs first; untick it if that's not what you want.
 - When a macro starts the package, Pace uses its own job script and keeps the queue, time, cores, memory, account and STAR-CCM+ version from yours. When a shell or Slurm script starts it, that script itself runs inside each case folder.
 - `.sim` files are chosen for each run and are never part of a preset. Other files that aren't text, or are over 1 MB, are left out and listed.
 - Scripts carry on after an interruption only if they are written to. Macros should look for `resume.flag` in the case folder, as the RBV scripts do.
-- **Share** saves a preset as one file to send to a teammate.
 - Custom presets can be added and removed. The two built-in presets cannot be deleted.
 - Presets are stored as JSON files in the application's `presets/` folder. Keep this folder writable when adding or editing presets.
 

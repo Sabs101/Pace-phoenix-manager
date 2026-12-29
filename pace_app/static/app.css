@@ -122,6 +122,17 @@ button:disabled, button:disabled:hover { background: var(--ahead); border-color:
 .link { min-height: 0; padding: 4px 0; border: 0; background: none; color: var(--blue); font-weight: 600; font-size: 15px; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
 .link:hover { background: none; color: var(--blue-deep); text-decoration-thickness: 2px; }
 .link.danger { color: var(--red-deep); }
+/* Team presets: one line of actions per row, with every Use button in the same place. */
+.presets td:first-child { min-width: 170px; }
+.presets td:nth-child(2) { width: 100%; }
+.preset-actions { display: flex; align-items: center; justify-content: flex-end; gap: 22px; white-space: nowrap; }
+@media (max-width: 700px) {
+  .presets, .presets tbody, .presets tr, .presets td { display: block; }
+  .presets thead { display: none; }
+  .presets tr { padding: 14px 0; border-bottom: 1px solid var(--line); }
+  .presets td { padding: 3px 0; border: 0; }
+  .preset-actions { flex-direction: row-reverse; padding-top: 8px; }
+}
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; }
 .busy::before { content: ""; width: 14px; height: 14px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: turn .8s linear infinite; }
 @keyframes turn { to { transform: rotate(1turn); } }

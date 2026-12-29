@@ -305,11 +305,6 @@ class Imports(unittest.TestCase):
         self.assertEqual((len(got), got[0]["entry"], got[0]["spec"]["nodes"]), (1, "macros/run.java", 2))
         self.assertIn("part.dbs", got[0]["notes"][-1])
 
-    def test_a_shared_preset_comes_back_the_same(self):
-        spec = self.read({**self.standard, "Turbulence.java": macro("Turbulence", "")})["spec"]
-        back = preset_import.inspect_files({PurePosixPath("team.json"): json.dumps({"name": "Team", "description": "d", "spec": spec})})["candidates"][0]
-        self.assertEqual((back["name"], back["spec"]), ("Team", spec))
-
     def test_macros_with_no_mesh_step_get_the_mesh_macro_first(self):
         c = self.read({"solve.java": macro("solve", "getSimulationIterator().run();"), "mesh.java": macro("mesh", "generateVolumeMesh();"), "Tune.java": macro("Tune", "")})
         self.assertEqual((c["entry"], c["spec"]["custom_macros"]), ("solve.java", ["Tune.java", "mesh.java"]))

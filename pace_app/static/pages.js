@@ -65,7 +65,7 @@ export function presetsView(main) {
   let presets = [], left = false, loading = false;
   const page = h("div", { class: "page" }, h("h1", {}, "Team presets"),
     h("div", { class: "row" }, zipButton, folderButton, add, macroButton, zip, folder),
-    h("p", { class: "quiet" }, "Drop any scripts here, or use Import: a ZIP, a folder, loose files, or a preset a teammate shared. Pace saves them and runs them exactly as written."),
+    h("p", { class: "quiet" }, "Import a ZIP, a folder or loose scripts, or drop them on this page. Pace saves them and runs them exactly as written."),
     trouble, status, body);
   main.append(page);
   page.addEventListener("dragover", (e) => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); });
@@ -76,15 +76,14 @@ export function presetsView(main) {
       const data = await api("/presets");
       if (left) return;
       presets = data.presets;
-      body.replaceChildren(h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Preset"), h("th", {}, "What it does"), h("th", {}, h("span", { class: "sr" }, "Actions")))),
+      body.replaceChildren(h("div", { class: "scroll" }, h("table", { class: "presets" }, h("thead", {}, h("tr", {}, h("th", {}, "Preset"), h("th", {}, "What it does"), h("th", {}, h("span", { class: "sr" }, "Actions")))),
         h("tbody", {}, presets.map((p) => h("tr", {}, h("td", {}, h("b", {}, p.name), p.protected && h("small", { class: "quiet", style: "display:block" }, "Built-in"),
           p.spec.custom_macros?.length > 0 && h("small", { class: "quiet", style: "display:block" }, `${p.spec.custom_macros.length} custom macro(s)`),
           p.spec.kind === "scripts" && h("small", { class: "quiet", style: "display:block" }, "Runs as written"),
           p.spec.kind !== "scripts" && !p.spec.custom_macros?.length && Object.keys(p.spec.custom_scripts || {}).length > 0 && h("small", { class: "quiet", style: "display:block" }, `${Object.keys(p.spec.custom_scripts).length} attached script file(s)`)),
-          h("td", {}, p.description), h("td", {}, h("div", { class: "row", style: "justify-content:flex-end" },
-            h("button", { type: "button", "aria-label": `Use ${p.name}`, onclick: () => { useDraft(p.spec, p.name); location.hash = "#/new"; } }, "Use"),
-            !p.protected && h("a", { class: "small", href: `/api/presets/${encodeURIComponent(p.id)}/share`, download: "", "aria-label": `Share ${p.name}`, title: "Save this preset as a file to send to a teammate" }, "Share"),
-            !p.protected && h("button", { class: "link danger", type: "button", "aria-label": `Remove ${p.name}`, onclick: (e) => remove(p, e.currentTarget) }, "Remove")))))))));
+          h("td", {}, p.description), h("td", {}, h("div", { class: "preset-actions" },
+            !p.protected && h("button", { class: "link danger", type: "button", "aria-label": `Remove ${p.name}`, onclick: (e) => remove(p, e.currentTarget) }, "Remove"),
+            h("button", { type: "button", "aria-label": `Use ${p.name}`, onclick: () => { useDraft(p.spec, p.name); location.hash = "#/new"; } }, "Use")))))))));
     } catch (problem) { if (!left) body.replaceChildren(problemBox(problem)); }
   }
 
