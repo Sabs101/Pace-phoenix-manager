@@ -265,7 +265,7 @@ class PracticeCluster(Cluster):
             _write(log, "error: License checkout failed: ccmppower not available\n", "a")
             j["state"] = "FAILED"
             return
-        meshes = kind != "continuation" and (spec.get("mesh") or kind in ("rbv", "mesh"))
+        meshes = kind != "continuation" and (spec.get("mesh") or kind in ("rbv", "mesh", "scripts"))
         if t < SETUP:
             return _write(stage, "parameters\n") if kind != "continuation" else None
         t -= SETUP

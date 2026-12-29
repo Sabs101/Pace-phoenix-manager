@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest import mock
 
 import numpy as np
@@ -19,7 +19,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from pace_app import engine, practice, remote, results, runs, server                # noqa: E402
+from pace_app import engine, practice, preset_import, remote, results, runs, server                # noqa: E402
 from pace_app.cluster import Cluster, PaceError                                           # noqa: E402
 
 SPEC = {"name": "test run", "sim": "pace_sims/practice_wing.sim", "email": "a@gatech.edu"}
@@ -240,6 +240,79 @@ class JobScripts(unittest.TestCase):
         self.assertTrue(all(j["state"] == "CANCELLED" for j in self.db["jobs"]))
         runs.restart(self.c, run, [0, 1], {"hours": 3})
         self.assertEqual(sum(j["state"] == "PENDING" for j in self.db["jobs"]), 4)
+
+
+def macro(name, body):
+    return f"package macro;\nimport star.common.*;\npublic class {name} extends StarMacro {{\n  public void execute() {{ {body} }}\n}}\n"
+
+
+class Imports(unittest.TestCase):
+    """Whatever a teammate changes must be what runs."""
+    standard = {n: engine.job_file(n) for n in engine.RBV_MACROS} | {"userParamsSweep.csv": "ID,alpha\n0,2\n1,4\n"}
+
+    def read(self, files):
+        return preset_import.inspect_files({PurePosixPath("team/" + n): t for n, t in files.items()})["candidates"][0]
+
+    def test_an_edited_script_is_used_not_translated(self):
+        edited = self.standard["run.java"].replace("{1000, 500, 1500}", "{800, 500, 1500}").replace("PROGRESS_EVERY = 50", "PROGRESS_EVERY = 25")
+        c = self.read({**self.standard, "run.java": edited})
+        self.assertEqual((c["spec"]["kind"], c["entry"], c["changed"]), ("scripts", "mainScript.java", ["run.java"]))
+        self.assertIn({"file": "run.java", "name": "STAGE_ITERS", "value": "{800, 500, 1500}"}, c["found"])
+        files, job, _ = runs.build_files(read(**c["spec"]))
+        self.assertEqual(files["team_scripts/run.java"], edited)
+        self.assertIn("PaceScripts.java", files[job]); self.assertNotIn("@@", files[job])
+        self.assertIn('"1" = 1 ]', files[job])                    # these scripts can resume
+
+    def test_a_new_macro_is_run_first(self):
+        c = self.read({**self.standard, "Turbulence.java": macro("Turbulence", "")})
+        self.assertEqual(c["spec"]["custom_macros"], ["Turbulence.java"])
+        self.assertIn("custom_macros=Turbulence.java", runs.build_files(read(**c["spec"]))[0]["pace_case.properties"])
+
+    def test_one_loose_macro_joins_a_normal_run(self):
+        c = self.read({"SolverSettings.java": macro("SolverSettings", "")})
+        self.assertEqual((c["spec"]["kind"], c["spec"]["custom_macros"]), ("single", ["SolverSettings.java"]))
+
+    def test_any_names_work_and_nothing_is_lost_silently(self):
+        c = self.read({"go.java": macro("go", 'play("grid.java"); play("solve.java");'), "grid.java": macro("grid", "generateVolumeMesh();"),
+                       "solve.java": macro("solve", "getSimulationIterator().step(40);"), "second.java": macro("second", "getSimulationIterator().run();"),
+                       "my notes.txt": "x", "job.slurm": "#!/bin/bash\n#SBATCH -t 90\n#SBATCH --mem-per-cpu=8G\n#SBATCH --exclusive\nmodule load starccmplus/19.06\n"})
+        self.assertEqual((c["entry"], c["spec"]["hours"], c["spec"]["memory"], c["spec"]["module"]), ("go.java", 2, 8192, "starccmplus/19.06"))
+        notes = " ".join(c["notes"])
+        self.assertIn("my notes.txt", c["spec"]["custom_scripts"])
+        for word in ("second.java", "--exclusive", "start"):
+            self.assertIn(word, notes)
+
+    def test_the_person_decides_when_it_is_not_clear_what_starts(self):
+        two = {n + ".java": macro(n, "getSimulationIterator().step(9);") for n in ("one", "two")} | {"inlet profile.tbl": "1 2"}
+        c = self.read(two)
+        self.assertTrue(c["unclear"]); self.assertEqual(c["options"], ["one.java", "two.java"])
+        again = preset_import.reread({"files": c["spec"]["custom_scripts"], "folder": "x", "entry": "two.java"})
+        self.assertEqual((again["unclear"], again["entry"], again["spec"]["kind"]), (False, "two.java", "scripts"))
+        self.assertIn("inlet profile.tbl", again["spec"]["custom_scripts"])
+
+    def test_a_job_script_that_does_more_is_run_itself(self):
+        c = self.read({"solve.java": macro("solve", "getSimulationIterator().run();"), "prep.py": "print(1)",
+                       "go.sh": "#!/bin/bash\n#SBATCH -t 2:00:00\npython3 prep.py\nstarccm+ -power -batch solve.java wing.sim\n"})
+        self.assertEqual((c["entry"], c["spec"]["kind"]), ("go.sh", "scripts"))
+        files, job, _ = runs.build_files(read(**c["spec"]))
+        self.assertIn("PROGRAM=go.sh", files[job]); self.assertIn("for name in wing.sim;", files[job]); self.assertNotIn("@@", files[job])
+        if shutil.which("bash") and os.name != "nt":
+            self.assertEqual(subprocess.run(["bash", "-n"], input=files[job], text=True, capture_output=True).stderr, "")
+
+    def test_parts_in_separate_folders_stay_together(self):
+        got = preset_import.inspect_files({PurePosixPath("p/macros/run.java"): macro("run", "getSimulationIterator().run();"), PurePosixPath("p/slurm/job.sh"): "#SBATCH -N 2\n",
+                                           PurePosixPath("p/data/in.xy"): "1"}, {PurePosixPath("p/data/part.dbs"): "not a text file"})["candidates"]
+        self.assertEqual((len(got), got[0]["entry"], got[0]["spec"]["nodes"]), (1, "macros/run.java", 2))
+        self.assertIn("part.dbs", got[0]["notes"][-1])
+
+    def test_a_shared_preset_comes_back_the_same(self):
+        spec = self.read({**self.standard, "Turbulence.java": macro("Turbulence", "")})["spec"]
+        back = preset_import.inspect_files({PurePosixPath("team.json"): json.dumps({"name": "Team", "description": "d", "spec": spec})})["candidates"][0]
+        self.assertEqual((back["name"], back["spec"]), ("Team", spec))
+
+    def test_macros_with_no_mesh_step_get_the_mesh_macro_first(self):
+        c = self.read({"solve.java": macro("solve", "getSimulationIterator().run();"), "mesh.java": macro("mesh", "generateVolumeMesh();"), "Tune.java": macro("Tune", "")})
+        self.assertEqual((c["entry"], c["spec"]["custom_macros"]), ("solve.java", ["Tune.java", "mesh.java"]))
 
 
 class _Ssh(paramiko.ServerInterface):

@@ -41,7 +41,7 @@ export HOME=${SLURM_SUBMIT_DIR}/.starhome
 mkdir -p "$HOME" || exit 1
 
 # -------------Environment Variables---------------- #
-MACROFILE=${SLURM_SUBMIT_DIR}/mainScript.java
+MACROFILE="${SLURM_SUBMIT_DIR}/@@MACRO@@"
 SIMFILE=${SLURM_SUBMIT_DIR}/Results/case_${SLURM_ARRAY_TASK_ID}/case${SLURM_ARRAY_TASK_ID}.sim
 
 # ---------------Resume or start fresh-------------- #
@@ -69,7 +69,7 @@ AUTOSAVES=$(for f in "$CASEDIR"/*@*.sim; do
   case "$it" in ''|*[!0-9]*) continue ;; esac
   echo "$((10#$it)) $(stat -c %Y "$f") $f"
 done | sort -k1,1nr -k2,2nr)
-if [ -n "$AUTOSAVES" ]; then
+if [ "@@RESUME@@" = 1 ] && [ -n "$AUTOSAVES" ]; then
   read -r CKPT_ITER _ CKPT <<< "$(echo "$AUTOSAVES" | sed -n 1p)"
   # A newly interrupted save may be empty or much smaller than the prior one.
   # Never delete or rename checkpoint candidates; keep them for manual fallback.
@@ -106,7 +106,7 @@ if [ ! -f "$SIMFILE" ];   then echo "ERROR: sim file not found: $SIMFILE"; exit 
 if [ ! -s "$SIMFILE" ];   then echo "ERROR: sim file is empty: $SIMFILE"; exit 1; fi
 # An empty or missing macro (a failed upload or edit) only shows up in STAR as
 # "ClassNotFoundException", sometimes after the mesh has already been built
-for m in mainScript run mesh UpdateParamsaoasweep ExportReportsParams hardcopyPlots; do
+for m in @@CHECK@@; do
   if [ ! -s "${SLURM_SUBMIT_DIR}/${m}.java" ]; then
     echo "ERROR: ${m}.java is missing or empty (0 bytes) in ${SLURM_SUBMIT_DIR}: re-copy it, then resubmit"
     ls -l "${SLURM_SUBMIT_DIR}/${m}.java" 2>&1
@@ -122,10 +122,16 @@ LOG=starccm_${SLURM_JOB_ID}_r${SLURM_RESTART_COUNT:-0}.log   # one log per (re)s
 STAR_PID=""
 trap 'echo "Interrupted; checkpoint recovery is handled by Slurm or Pace."; [ -z "$STAR_PID" ] || kill "$STAR_PID" 2>/dev/null; exit 143' TERM
 
-starccm+ -licpath 27100@ugslic2.ecs.gatech.edu -machinefile "$MACHINEFILE" -np "$NP" -batch "$MACROFILE" "$SIMFILE" > "$LOG" 2>&1 &
+@@LAUNCH@@
 STAR_PID=$!
 wait $STAR_PID
 STAR_EXIT=$?
+@@AFTER@@# STAR reports a macro it can't compile and then carries on without it. Never call that finished,
+# unless it was only a picture or report macro, which can't affect the solution.
+if grep "ClassNotFoundException\|NoClassDefFoundError" "$LOG" | grep -qv "PaceReports\|PacePlots\|SavePlots\|hardcopyPlots\|ExportReportsParams"; then
+  echo "ERROR: STAR-CCM+ could not load one of the macros, so this result can't be trusted"
+  rm -f case_finished.flag
+fi
 
 # ----------------Report What Happened-------------- #
 # STAR's own output goes to $LOG; summarize it here so this .out file says why a case

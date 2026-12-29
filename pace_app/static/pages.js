@@ -58,16 +58,18 @@ export function presetsView(main) {
   const trouble = h("div", {}), status = h("p", { role: "status", class: "quiet" });
   const add = h("button", { type: "button", onclick: () => addPreset() }, "Add preset");
   const macroButton = h("button", { type: "button", onclick: () => createMacroPreset() }, "Create custom macro");
-  const zip = h("input", { type: "file", accept: ".zip", class: "sr", tabindex: "-1" });
+  const zip = h("input", { type: "file", accept: ".zip,.java,.sh,.sbatch,.slurm,.py,.json,.csv,.txt", multiple: true, class: "sr", tabindex: "-1" });
   const folder = h("input", { type: "file", webkitdirectory: true, multiple: true, class: "sr", tabindex: "-1" });
-  const zipButton = h("button", { type: "button", class: "primary", onclick: () => zip.click() }, "Import scripts ZIP");
-  const folderButton = h("button", { type: "button", onclick: () => folder.click() }, "Import script folder");
+  const zipButton = h("button", { type: "button", class: "primary", onclick: () => zip.click() }, "Import a preset");
+  const folderButton = h("button", { type: "button", onclick: () => folder.click() }, "Import a folder");
   let presets = [], left = false, loading = false;
   const page = h("div", { class: "page" }, h("h1", {}, "Team presets"),
     h("div", { class: "row" }, zipButton, folderButton, add, macroButton, zip, folder),
-    h("p", { class: "quiet" }, "Import a team script package or create a reusable preset. The two built-in presets cannot be removed."),
+    h("p", { class: "quiet" }, "Drop any scripts here, or use Import: a ZIP, a folder, loose files, or a preset a teammate shared. Pace saves them and runs them exactly as written."),
     trouble, status, body);
   main.append(page);
+  page.addEventListener("dragover", (e) => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); });
+  page.addEventListener("drop", (e) => { if (e.dataTransfer.files.length) { e.preventDefault(); bringIn(zipButton, [...e.dataTransfer.files]); } });
 
   async function load() {
     try {
@@ -77,9 +79,11 @@ export function presetsView(main) {
       body.replaceChildren(h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Preset"), h("th", {}, "What it does"), h("th", {}, h("span", { class: "sr" }, "Actions")))),
         h("tbody", {}, presets.map((p) => h("tr", {}, h("td", {}, h("b", {}, p.name), p.protected && h("small", { class: "quiet", style: "display:block" }, "Built-in"),
           p.spec.custom_macros?.length > 0 && h("small", { class: "quiet", style: "display:block" }, `${p.spec.custom_macros.length} custom macro(s)`),
-          !p.spec.custom_macros?.length && Object.keys(p.spec.custom_scripts || {}).length > 0 && h("small", { class: "quiet", style: "display:block" }, `${Object.keys(p.spec.custom_scripts).length} attached script file(s)`)),
+          p.spec.kind === "scripts" && h("small", { class: "quiet", style: "display:block" }, "Runs as written"),
+          p.spec.kind !== "scripts" && !p.spec.custom_macros?.length && Object.keys(p.spec.custom_scripts || {}).length > 0 && h("small", { class: "quiet", style: "display:block" }, `${Object.keys(p.spec.custom_scripts).length} attached script file(s)`)),
           h("td", {}, p.description), h("td", {}, h("div", { class: "row", style: "justify-content:flex-end" },
             h("button", { type: "button", "aria-label": `Use ${p.name}`, onclick: () => { useDraft(p.spec, p.name); location.hash = "#/new"; } }, "Use"),
+            !p.protected && h("a", { class: "small", href: `/api/presets/${encodeURIComponent(p.id)}/share`, download: "", "aria-label": `Share ${p.name}`, title: "Save this preset as a file to send to a teammate" }, "Share"),
             !p.protected && h("button", { class: "link danger", type: "button", "aria-label": `Remove ${p.name}`, onclick: (e) => remove(p, e.currentTarget) }, "Remove")))))))));
     } catch (problem) { if (!left) body.replaceChildren(problemBox(problem)); }
   }
@@ -106,11 +110,13 @@ export function presetsView(main) {
       h("tbody", {}, data.map(row => h("tr", {}, row.map(v => h("td", {}, String(v))))))));
     return h("div", { class: "stack" },
       h("p", {}, c.description),
-      Object.keys(s.custom_scripts || {}).length > 0 && h("p", { class: "quiet small" }, `${Object.keys(s.custom_scripts).length} script/support file(s) retained`),
+      c.changed?.length > 0 && h("p", {}, h("b", {}, "Edited by your team: "), c.changed.join(", "), ". These versions are the ones that will run."),
+      c.notes?.length > 0 && h("div", { class: "notice" }, h("h3", {}, "Check before you save"), h("ul", {}, c.notes.map(n => h("li", {}, n)))),
+      c.found?.length > 0 && h("details", { open: true }, h("summary", {}, "Settings found in the scripts"), table(["File", "Setting", "Value"], c.found.map(f => [f.file, f.name, f.value]))),
       h("p", {}, `${s.nodes} node(s) · ${s.cores} cores/node · ${s.memory} MB/core · ${s.hours} h · ${s.queue === "inferno" ? "Paid (inferno)" : "Free (embers)"} · ${s.at_once} cases at once`),
-      h("p", { class: "quiet small" }, `${s.module} · Account: ${s.account} · Mesh first · CFL from the simulation`),
+      h("p", { class: "quiet small" }, `${s.module} · Account: ${s.account}${s.kind === "scripts" || c.unclear ? "" : " · Mesh first · CFL from the simulation"}`),
       s.queue === "inferno" && h("p", { class: "notice" }, "This package requests the paid queue. You can change it in the new run before submitting."),
-      s.stages?.length && h("div", {}, h("h3", {}, `Stages: ${s.stage_parameter}`),
+      s.stages?.length > 0 && h("div", {}, h("h3", {}, `Stages: ${s.stage_parameter}`),
         table(["Value", "Iterations", "SST model"], s.stages.map(([value, iters, qcr]) => [value, iters, qcr ? "QCR" : "Linear"]))),
       rows.length > 0 && h("details", { open: rows.length <= 6 }, h("summary", {}, `Case table (${rows.length})`), table(["Case", ...columns], rows.map((r,i) => [i,...r]))));
   }
@@ -120,13 +126,30 @@ export function presetsView(main) {
       let selectedMacros = new Set(chosen?.spec?.custom_macros || []);
       const name = h("input", { maxlength: 60, required: true, value: chosen?.name || "" });
       const description = h("input", { maxlength: 200, value: chosen?.description || "" });
-      const preview = h("div", {}), macros = h("div", {}), where = h("div", {}), button = h("button", { class: "primary", disabled: !chosen }, "Save preset");
+      const starts = h("div", {}), preview = h("div", {}), macros = h("div", {}), where = h("div", {}), button = h("button", { class: "primary", disabled: !chosen || chosen.unclear }, "Save preset");
+      // Which file starts the rest. Usually found by itself; when it isn't clear, the person decides before saving.
+      const startPicker = () => {
+        if (!chosen?.options?.length || (chosen.options.length < 2 && !chosen.unclear)) return starts.replaceChildren();
+        const pick = h("select", { onchange: async () => {
+          const at = result.candidates.indexOf(chosen), asked = pick.value;
+          const next = await working(button, where, () => api("/presets/reread", { files: chosen.spec.custom_scripts, folder: chosen.folder, entry: asked }));
+          if (!next) return;
+          if (description.value === chosen.description) description.value = next.description;
+          next.answered = true; chosen = result.candidates[at] = next; selectedMacros = new Set(next.spec.custom_macros); paint();
+          starts.querySelector("select")?.focus();
+        } }, chosen.unclear && h("option", { value: "?", disabled: true, selected: true }, "Choose one"),
+          chosen.options.map(f => h("option", { value: f, selected: !chosen.unclear && f === chosen.entry }, f)),
+          h("option", { value: "", selected: !chosen.unclear && !chosen.entry }, "None: run a normal simulation with the ticked macros"));
+        starts.replaceChildren(h("div", { class: chosen.unclear ? "notice" : "" },
+          field(chosen.unclear ? "Which file starts everything?" : "Starts with", pick, chosen.unclear ? "Pick the one your teammate runs by hand. It starts the others." : "Change this if your team starts it from a different file.")));
+      };
       const paint = () => {
+        startPicker();
         preview.replaceChildren(chosen ? summary(chosen) : h("p", { class: "quiet" }, "Choose the folder containing the intended case table and scripts."));
         const options = chosen?.macro_candidates || [];
-        if (options.length) {
-          macros.replaceChildren(h("h3", {}, "Run before solving"),
-            h("p", { class: "quiet small" }, "Select Java macros to run after meshing and before the solver. Review their source first: a selected macro runs on PACE and can stop a case if it fails. Shell and support files are kept but are not run automatically."),
+        if (options.length && !chosen.unclear) {
+          macros.replaceChildren(h("h3", {}, chosen.entry ? "Also run first" : "Run before solving"),
+            h("p", { class: "quiet small" }, chosen.entry ? `Nothing in the package starts these. Tick the ones to run before ${chosen.entry}, in this order.` : "Ticked macros run after meshing and before the solver. Read them first: a macro that fails stops its case."),
             h("div", { class: "choices" }, options.map(file => h("label", { class: "choice" },
               h("input", { type: "checkbox", checked: selectedMacros.has(file), onchange: e => {
                 if (e.target.checked) selectedMacros.add(file); else selectedMacros.delete(file);
@@ -138,17 +161,17 @@ export function presetsView(main) {
                 truncated && h("p", { class: "quiet small" }, "Preview limited to the first 60,000 characters."),
                 h("pre", { class: "lines" }, truncated ? source.slice(0, 60000) : source));
             })));
-        } else if (chosen && Object.keys(chosen.spec?.custom_scripts || {}).length) {
+        } else if (chosen && !chosen.unclear && !chosen.entry && chosen.spec?.kind !== "rbv" && Object.keys(chosen.spec?.custom_scripts || {}).length) {
           macros.replaceChildren(h("p", { class: "quiet small" }, "No runnable Java macro was detected. The imported files will be kept with the preset."));
         } else macros.replaceChildren();
-        button.disabled = !chosen;
+        button.disabled = !chosen || chosen.unclear;
       };
       paint();
       const choices = result.candidates.map((c,i) => h("label", { class: "choice" },
         h("input", { type: "radio", name: "script-set", checked: c === chosen, onchange: () => {
           chosen = c; selectedMacros = new Set(c.spec?.custom_macros || []); name.value = c.name; description.value = c.description; paint();
         } }),
-        h("span", {}, h("b", {}, c.job_name || c.name), h("small", {}, `${c.folder === "." ? "ZIP root" : c.folder} · ${(c.spec.rows || []).length} case(s) · ${c.spec.hours} h · ${c.spec.queue}`))));
+        h("span", {}, h("b", {}, c.job_name || c.name), h("small", {}, `${c.folder === "." ? "Your files" : c.folder} · ${Math.max(1, (c.spec.rows || []).length)} case(s) · ${c.spec.hours} h · ${c.spec.queue}`))));
       return h("form", { class: "stack", onsubmit: async e => {
         e.preventDefault();
         if (!chosen) return;
@@ -156,11 +179,11 @@ export function presetsView(main) {
         const saved = await working(button, where, () => save(name.value, description.value, spec));
         if (saved) close(name.value.trim());
       } },
-        h("p", {}, "Pace reads supported run settings and keeps the imported files. Selected Java macros run after meshing and before solving; other files are included but not executed. Importing a package never submits a simulation."),
-        result.rejected.length && h("details", { open: !result.candidates.length }, h("summary", {}, `Couldn't translate ${result.rejected.length} script set(s)`),
+        h("p", {}, "Pace runs the package's own macros without changing them, and handles the queue, recovery and results around them. Nothing is submitted until you start a run."),
+        result.rejected.length > 0 && h("details", { open: !result.candidates.length }, h("summary", {}, `Couldn't translate ${result.rejected.length} script set(s)`),
           result.rejected.map(r => h("div", { class: "notice" }, h("b", {}, r.folder), h("p", {}, r.title), r.help && h("p", {}, r.help), r.detail && h("p", {}, r.detail)))),
         result.candidates.length > 0 && h("div", { class: "choices" }, choices),
-        result.candidates.length > 0 && preview, result.candidates.length > 0 && macros,
+        result.candidates.length > 0 && starts, result.candidates.length > 0 && preview, result.candidates.length > 0 && macros,
         result.candidates.length > 0 && field("Preset name", name, null, "preset_name"),
         result.candidates.length > 0 && field("Description", description),
         where, h("div", { class: "row" }, result.candidates.length > 0 && button, h("button", { type: "button", onclick: () => close() }, "Cancel")));
@@ -183,26 +206,23 @@ export function presetsView(main) {
       if (status.textContent === "Reading the script package…") status.textContent = "";
     }
   }
-  zip.onchange = () => {
-    const f = zip.files[0]; zip.value = "";
-    if (!f) return;
-    importFrom(zipButton, async () => {
-      if (f.size > 256 * 1024 * 1024) throw new Problem({ title: "This ZIP is larger than 256 MB", help: "Extract it and choose the script folder instead." });
-      const response = await fetch("/api/presets/import-package", { method: "POST", headers: { "X-Pace": "1" }, body: f });
+  const readFile = async (f, path) => f.size > 1024 * 1024 ? { path, skipped: "too large" } : { path, text: await f.text() };
+  /** Anything the person hands over: one ZIP, or any mix of files. */
+  function bringIn(button, files) {
+    const archive = files.find(f => /\.zip$/i.test(f.name));
+    importFrom(button, async () => {
+      if (!archive) return api("/presets/import-folder", { files: await Promise.all(files.filter(f => !/\.sim$/i.test(f.name)).map(f => readFile(f, f.webkitRelativePath || f.name))) });
+      if (files.length > 1) throw new Problem({ title: "Import one ZIP at a time", help: "Or choose the files themselves." });
+      if (archive.size > 256 * 1024 * 1024) throw new Problem({ title: "This ZIP is larger than 256 MB", help: "Leave the .sim files out of it, or import the script folder instead." });
+      const response = await fetch("/api/presets/import-package", { method: "POST", headers: { "X-Pace": "1" }, body: archive });
       const data = await response.json();
       if (!response.ok) throw new Problem(data);
       return data;
     });
-  };
-  folder.onchange = () => {
-    const files = [...folder.files]; folder.value = "";
-    if (!files.length) return;
-    importFrom(folderButton, async () => {
-      const relevant = files.filter(f => /\.(?:java|sh|bash|py|m|r|ps1|bat|cmd|csv|properties|json|txt)$/i.test(f.name));
-      if (relevant.some(f => f.size > 1024 * 1024) || relevant.reduce((n,f) => n + f.size, 0) > 2 * 1024 * 1024)
-        throw new Problem({ title: "The scripts are too large to inspect", help: "Choose the folder containing just the scripts." });
-      return api("/presets/import-folder", { files: await Promise.all(relevant.map(async f => ({ path: f.webkitRelativePath || f.name, text: await f.text() }))) });
-    });
+  }
+  for (const [input, button] of [[zip, zipButton], [folder, folderButton]]) input.onchange = () => {
+    const files = [...input.files]; input.value = "";
+    if (files.length) bringIn(button, files);
   };
 
   async function addPreset() {

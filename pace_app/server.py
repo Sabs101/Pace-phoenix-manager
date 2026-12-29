@@ -289,7 +289,7 @@ def get_run(app, s, request, body):
     spec = run.get("spec") or {}
     run["saved"] = app.saved_cases(request.path_params["run"],
                                     identity=run_identity(s.need(), request.path_params["run"], run))
-    run["table"] = {"columns": spec.get("columns", []), "rows": spec.get("rows", [])} if run["kind"] in ("sweep", "rbv") else None
+    run["table"] = {"columns": spec.get("columns", []), "rows": spec.get("rows", [])} if spec.get("rows") and run["kind"] in ("sweep", "rbv", "scripts") else None
     return run
 
 
@@ -582,7 +582,7 @@ def results_csv(app, s, request, body):
         for case in run["cases"]:
             n = case["case"]
             row = {"case": n, "status": case["label"]}
-            if run["kind"] in ("sweep", "rbv") and n < len(spec.get("rows", [])):
+            if run["kind"] in ("sweep", "rbv", "scripts") and n < len(spec.get("rows", [])):
                 row.update(zip(spec["columns"], spec["rows"][n]))
             folder = cluster.path(f"{runs.RUNS}/{run_id}/case_{n}")
             if run["kind"] == "continuation":
@@ -1008,6 +1008,20 @@ import_preset_package.raw = True
 def import_preset_folder(app, s, request, body):
     return preset_import.inspect_folder(body)
 
+
+def reread_package(app, s, request, body):
+    return preset_import.reread(body)
+
+
+def share_preset(app, s, request, body):
+    """A preset as one file, to send to a teammate. They bring it in with Import."""
+    preset_id = request.path_params["id"]
+    path = PRESETS / f"{preset_id}.json"
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", preset_id) or not path.is_file() or path.is_symlink():
+        raise PaceError("That preset no longer exists")
+    return Response(path.read_bytes(), media_type="application/json", headers={"Content-Disposition": f'attachment; filename="{preset_id}.json"'})
+
+
 def quit_app(app, s, request, body):
     disconnect(app, s, request, body)
     threading.Timer(0.4, app.quit).start()
@@ -1060,6 +1074,7 @@ def build(app):
         r("/files", list_files), r("/sims", find_sims), r("/upload", upload, "POST"), r("/download", download), r("/files/delete", delete_file, "POST"),
         r("/presets", list_presets), r("/presets", save_preset, "POST"),
         r("/presets/delete", delete_preset, "POST"), r("/presets/import-package", import_preset_package, "POST"),
-        r("/presets/import-folder", import_preset_folder, "POST"),
+        r("/presets/import-folder", import_preset_folder, "POST"), r("/presets/reread", reread_package, "POST"),
+        r("/presets/{id}/share", share_preset),
         Mount("/static", FreshFiles(directory=HERE / "static")),
     ])

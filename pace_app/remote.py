@@ -176,7 +176,7 @@ def case_state(folder, number, kind="existing", strict=False, spec=None, brief=F
             return os.path.isfile(path) and os.path.getsize(path) > 0
         except OSError:
             return False
-    if kind == "rbv":
+    if kind in ("rbv", "scripts"):
         candidates = [p for p in glob.glob(os.path.join(d, "*@*.sim")) if re.search(r"@\d+\.sim$", p)]
     elif kind == "continuation":
         candidates = glob.glob(os.path.join(d, "*_beta.sim"))

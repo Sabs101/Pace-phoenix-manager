@@ -218,7 +218,7 @@ function openRun(root, runId, caseId, app, changed) {
 
   /** The test worked: go straight to the last step with the whole table, ready to submit. */
   function runAll() { useDraft({ ...run.spec, name: `${run.name.slice(0, 48)}, all cases` }, "", { step: 2, all: true }); location.hash = "#/new"; }
-  function changeSettings() { useDraft({ ...run.spec }, "", { step: ["sweep", "rbv"].includes(run.spec.kind) && loadedCase.failure.title.startsWith("A column") ? 1 : 2, all: !planned(), advanced: true }); location.hash = "#/new"; }
+  function changeSettings() { useDraft({ ...run.spec }, "", { step: ["sweep", "rbv", "scripts"].includes(run.spec.kind) && loadedCase.failure.title.startsWith("A column") ? 1 : 2, all: !planned(), advanced: true }); location.hash = "#/new"; }
 
   async function stop(number) {
     const what = number === null ? run.name : `${run.name}, ${caseName(run, number)}`;
@@ -376,7 +376,7 @@ function sentence(run, c, bytes) {
   if (!c) return run.label + (left ? `. ${remaining(left)}.` : bytes ? `. ${size(bytes)} of solved files${run.state === "finished" ? "" : " so far"}.` : ".");
   return {
     queued: "Waiting for a free PACE computer. You can close this app; the run starts by itself.", starting: "Starting on PACE.", meshing: "Building the mesh. Time left appears once it starts solving.",
-    solving: left !== null && left !== undefined ? remaining(left) : run.kind === "continuation" ? (c.points_total ? `Stepping through the angles. ${c.points} of ${c.points_total} solved.` : "Stepping through the angles.") : run.spec?.use_file_stopping ? "Solving using the simulation’s stopping criteria. Finish time is unknown." : "Solving. Working out the time left.",
+    solving: left !== null && left !== undefined ? remaining(left) : run.kind === "scripts" ? "Running the team scripts. Follow the plot below; the finish time isn't known." : run.kind === "continuation" ? (c.points_total ? `Stepping through the angles. ${c.points} of ${c.points_total} solved.` : "Stepping through the angles.") : run.spec?.use_file_stopping ? "Solving using the simulation’s stopping criteria. Finish time is unknown." : "Solving. Working out the time left.",
     saving: "Saving the result on PACE.", finished: c.invalid?.length ? "Finished, but the results aren't valid numbers." : bytes ? `Finished. The solved file is on PACE, ready to save to your laptop${saved}.` : "Finished.",
     restarting: c.checkpoint ? "Waiting to resume from an available save point." : "Waiting to run again. No usable save point is visible.", stopped: run.kind === "existing" ? "Not running. Made with the original app." : c.checkpoint ? "Stopped. A saved simulation is available for recovery." : "Stopped. No usable save point was found; starting again begins from the original simulation.", failed: c.label, unknown: c.label, incomplete: "The completion marker exists, but the saved simulation is missing or empty.",
   }[c.state];

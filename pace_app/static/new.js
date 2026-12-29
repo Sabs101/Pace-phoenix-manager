@@ -131,6 +131,7 @@ const KINDS = {
   rbv: ["Staged parameter sweep", "Meshes once per case, then changes a global parameter in successive stages, reusing the flow solution."],
   continuation: ["Sideslip continuation", "Starts from a solved file and steps the angle, reusing each solution for the next."],
   mesh: ["Mesh only", "Builds the mesh, saves the file and stops."],
+  scripts: ["Team scripts", "Runs the imported scripts exactly as written. They decide the mesh, solver settings and iterations."],
 };
 const load = () => { try { return JSON.parse(sessionStorage.getItem("pace-draft")); } catch { return null; } };
 const store = (draft) => { try { sessionStorage.setItem("pace-draft", JSON.stringify(draft)); } catch { /* private window */ } };
@@ -161,7 +162,7 @@ export function newRunView(main, _, app) {
   const text = (key, props = {}) => h("input", { value: spec[key] ?? "", oninput: (e) => set(key, e.target.value), ...props });
   const num = (key, props = {}) => h("input", { type: "number", inputmode: "decimal", step: "any", value: String(spec[key] ?? ""), oninput: (e) => set(key, e.target.value === "" ? null : Number(e.target.value)), ...props });
   const tick = (key, title, help, redraw) => h("label", { class: "choice" }, h("input", { type: "checkbox", checked: !!spec[key], onchange: (e) => set(key, e.target.checked, redraw) }), h("span", {}, h("b", {}, title), help && h("small", {}, help)));
-  const table = () => ["sweep", "rbv"].includes(spec.kind);
+  const table = () => ["sweep", "rbv"].includes(spec.kind) || (spec.kind === "scripts" && spec.rows.length > 0);
   const fileStopping = () => ["single", "sweep"].includes(spec.kind) && spec.use_file_stopping;
   const CFL_KINDS = ["single", "sweep", "continuation", "rbv"];
   const cflWords = () => !CFL_KINDS.includes(spec.kind) ? "" : spec.cfl === "fixed" ? `CFL fixed at ${spec.cfl_value}` : spec.cfl === "ramp" ? `CFL ramps to ${spec.cfl_value}` : "CFL from the file";
@@ -174,9 +175,9 @@ export function newRunView(main, _, app) {
     const item = (label, value) => value && [h("dt", {}, label), h("dd", {}, value)];
     side.replaceChildren(...[h("h2", {}, spec.name || "Your run"), h("dl", {}, [
       item("Simulation", file?.name || (sendingMine() && `${upload.name}, uploading`)), item("Folder on PACE", spec.name && where()), item("Running", KINDS[spec.kind][0] + (table() || cases() > 1 ? `, ${count(cases(), "case")}` : "")),
-      item("Iterations", spec.kind === "rbv" ? spec.stages.reduce((n, x) => n + Number(x[1] || 0), 0).toLocaleString() + " per case" : fileStopping() ? "Stopping criteria in the .sim" : ["single", "sweep"].includes(spec.kind) && Number(spec.iterations).toLocaleString()),
+      item("Iterations", spec.kind === "scripts" ? "Set by the scripts" : spec.kind === "rbv" ? spec.stages.reduce((n, x) => n + Number(x[1] || 0), 0).toLocaleString() + " per case" : fileStopping() ? "Stopping criteria in the .sim" : ["single", "sweep"].includes(spec.kind) && Number(spec.iterations).toLocaleString()),
       item("Queue", spec.queue === "embers" ? "Free" : `Paid, from ${spec.account}`), item("Computer", machine()), item("Started from", from)].filter(Boolean).map((pair) => h("div", {}, pair))),
-      spec.custom_macros?.length > 0 && h("p", { class: "quiet small", style: "margin-top:10px" }, `${spec.custom_macros.length} custom macro(s) will run before solving.`),
+      spec.custom_macros?.length > 0 && h("p", { class: "quiet small", style: "margin-top:10px" }, `${spec.custom_macros.length} custom macro(s) will run ${spec.kind === "scripts" ? "before the scripts" : "before solving"}.`),
       resumed && h("p", { class: "quiet small", style: "margin-top:16px" }, "These are the settings you were working on earlier."),
       (resumed || from || file || step > 0) && h("p", { style: "margin-top:10px" }, h("button", { class: "link", type: "button", onclick: startOver }, "Start over"))].filter(Boolean));
   }
@@ -303,12 +304,14 @@ export function newRunView(main, _, app) {
       set("kind", kind, true); form.querySelector("input[name=kind]:checked")?.focus();
     } }), h("span", {}, h("b", {}, KINDS[kind][0]), h("small", {}, KINDS[kind][1])));
     const more = ["rbv", "continuation", "mesh"];
-    const parts = [heading("What should it run?"), h("fieldset", {}, h("legend", { class: "sr" }, "Kind of run"), h("div", { class: "choices" }, choice("single"), choice("sweep")),
+    const parts = [heading("What should it run?"), h("fieldset", {}, h("legend", { class: "sr" }, "Kind of run"), h("div", { class: "choices" }, spec.entry && choice("scripts"), choice("single"), choice("sweep")),
       h("details", { open: more.includes(spec.kind) }, h("summary", {}, "More kinds of run"), h("div", { class: "choices" }, more.map(choice))))];
     if (["single", "sweep"].includes(spec.kind)) parts.push(
       tick("use_file_stopping", "Use stopping criteria from the simulation", "Run until STAR-CCM+ stops according to the .sim. No fixed iteration limit or estimated finish time is imposed by Pace.", true),
       !fileStopping() && h("div", { class: "grid" }, field("Iterations", num("iterations", { min: 1, step: 1 }), "How long the solver runs. 1,000 is a common start.", "iterations")),
       tick("mesh", "Build the mesh first", "Keep this on if any parameter changes geometry or requires remeshing. Turn it off only if the existing mesh is valid."));
+    if (spec.kind === "scripts") parts.push(h("details", {}, h("summary", {}, `Read the scripts (starts with ${spec.entry})`),
+      Object.keys(spec.custom_scripts).sort((a, b) => (b === spec.entry) - (a === spec.entry) || a.localeCompare(b)).map((f) => h("details", {}, h("summary", {}, f), h("pre", { class: "lines" }, spec.custom_scripts[f].slice(0, 60000))))));
     if (table()) parts.push(caseTable());
     if (spec.kind === "rbv") parts.push(stageTable());
     if (spec.kind === "continuation") parts.push(h("div", { class: "grid" }, field("Angle parameter", text("beta_name"), "Its exact name in the .sim.", "beta_name"), field("First angle", num("beta_start"), "Leave empty to start where the file is.", "beta_start"), field("Last angle", num("beta_end"), null, "beta_end"), field("Step", num("beta_step"), null, "beta_step"),

@@ -9,7 +9,7 @@ import zipfile
 from collections import defaultdict
 from pathlib import PurePosixPath
 
-from . import runs
+from . import runs, scripts
 from .cluster import PaceError
 
 MAX_ARCHIVE = 256 * 1024 * 1024
@@ -80,7 +80,8 @@ def _path(value):
 
 
 def _wanted(path):
-    return path.name in REQUIRED or path.suffix.lower() in {".java", ".sh", ".bash", ".py", ".m", ".r", ".ps1", ".bat", ".cmd", ".csv", ".properties", ".json", ".txt"}
+    """Everything a script might read. Simulations are chosen per run, and hidden system files are noise."""
+    return path.suffix.lower() != ".sim" and not any(p.startswith((".", "__MACOSX")) for p in path.parts) and path.name.lower() not in ("thumbs.db", "desktop.ini")
 
 
 def _insert(files, path, value):
@@ -91,8 +92,20 @@ def _insert(files, path, value):
     files[path] = value
 
 
+def as_text(data):
+    """The text in a file, or None if it holds something else."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", "replace")
+    if b"\x00" in data:
+        return None
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", "replace")                  # Windows editors still write this
+
+
 def inspect_zip(stream):
-    files, total = {}, 0
+    files, skipped, total = {}, {}, 0
     try:
         with zipfile.ZipFile(stream) as archive:
             infos = archive.infolist()
@@ -106,36 +119,40 @@ def inspect_zip(stream):
                     continue
                 if stat.S_ISLNK(item.external_attr >> 16) or item.flag_bits & 1:
                     raise invalid("Linked or encrypted scripts cannot be imported")
-                total += item.file_size
-                if item.file_size > MAX_TEXT or total > MAX_TOTAL:
-                    raise invalid("The scripts are too large to inspect", "Choose just the script folder.")
+                if item.file_size > MAX_TEXT or total + item.file_size > MAX_TOTAL:
+                    skipped[path] = "too large"
+                    continue
                 with archive.open(item) as source:
                     data = source.read(MAX_TEXT + 1)
-                if len(data) > MAX_TEXT:
-                    raise invalid("A script is too large to inspect")
-                _insert(files, path, data.decode("utf-8-sig"))
+                total += len(data)
+                text = as_text(data)
+                if text is None:
+                    skipped[path] = "not a text file"
+                else:
+                    _insert(files, path, text)
     except (zipfile.BadZipFile, UnicodeError, RuntimeError, NotImplementedError, OSError) as exc:
         raise invalid("Couldn't read this script ZIP", "Select an ordinary ZIP containing UTF-8 text scripts and support files.") from exc
-    return inspect_files(files)
+    return inspect_files(files, skipped)
 
 
 def inspect_folder(body):
     entries = body.get("files")
-    if not isinstance(entries, list) or len(entries) > MAX_ENTRIES:
-        raise invalid("Choose a folder containing the team scripts")
-    files, total = {}, 0
+    if not isinstance(entries, list) or not entries or len(entries) > MAX_ENTRIES:
+        raise invalid("Choose the scripts to import")
+    files, skipped, total = {}, {}, 0
     for entry in entries:
         if not isinstance(entry, dict):
             raise invalid("Invalid script file")
-        path = _path(entry.get("path"))
+        path, value = _path(entry.get("path")), entry.get("text")
         if not _wanted(path):
             continue
-        value = entry.get("text")
+        size = len(value.encode("utf-8")) if isinstance(value, str) else 0
+        if entry.get("skipped") or "\x00" in (value or "") or size > MAX_TEXT or total + size > MAX_TOTAL:
+            skipped[path] = str(entry.get("skipped") or ("not a text file" if "\x00" in (value or "") else "too large"))
+            continue
         _insert(files, path, value)
-        total += len(value.encode("utf-8"))
-        if total > MAX_TOTAL:
-            raise invalid("The scripts are too large to inspect")
-    return inspect_files(files)
+        total += size
+    return inspect_files(files, skipped)
 
 
 def _read_csv(text):
@@ -245,81 +262,157 @@ def _translate(group, folder):
     # Known pipeline files are translated into Pace's managed workflow. Any
     # additional files are retained as a team script bundle, not discarded.
     custom_scripts = {name: text for name, text in group.items() if name not in REQUIRED}
+    if scripts.macros(custom_scripts):
+        raise invalid("The package has extra macros")            # so run the package itself, extras included
     spec.update(custom_scripts=custom_scripts, custom_macros=[])
     spec = validate_spec(spec)
     name = (folder.name if str(folder) != "." else job or "Team run").replace("_", " ").replace("-", " ")
     desc = ("Staged parameter sweep" if profile == "staged" else f"Parameter sweep, {fixed_iterations:,} fixed iterations" if fixed_iterations is not None else "Parameter sweep using simulation stopping criteria")
     return {"folder": str(folder), "name": name[:60], "description": desc, "job_name": job, "spec": spec,
-            "macro_candidates": _macro_candidates(custom_scripts)}
+            "macro_candidates": [], "entry": "", "notes": [f"Kept with the preset but not run: {n}" for n in custom_scripts],
+            "options": [], "unclear": False, "found": [], "changed": []}
 
 
-def _macro_candidates(files):
-    """Only offer files that declare a matching STAR-CCM+ macro class."""
-    reserved = {"PaceCase", "SavePlots", "BetaContinuation", "mainScript", "run", "mesh",
-                "UpdateParamsaoasweep", "ExportReportsParams", "hardcopyPlots"}
-    found = []
-    for name, source in files.items():
-        stem = PurePosixPath(name).stem
-        if (PurePosixPath(name).suffix.lower() == ".java" and stem not in reserved
-                and re.search(r"\bclass\s+" + re.escape(stem) + r"\s+extends\s+StarMacro\b", source)):
-            found.append(name)
-    return sorted(found, key=str.casefold)
+def _run_as_written(files, folder, chosen=None):
+    """Turn any other package into a preset that runs its own files, unchanged.
 
-
-def _translate_custom(group, folder):
-    """Keep an unrecognized script bundle intact and start from safe run defaults.
-
-    Pace does not guess what unfamiliar macros do. A user can explicitly select
-    compatible Java macros to run at the managed pre-solve hook after reviewing
-    the source; shell and support files are carried with the preset only.
+    With something that starts the rest, the whole package runs as written. Loose macros, such as new
+    solver settings, run before the solver in a normal simulation. If it isn't clear what starts the
+    package, the person is asked: chosen is their answer, or "" for a normal simulation.
     """
-    files = dict(group)
-    if not any(PurePosixPath(name).suffix.lower() in (".java", ".sh", ".bash", ".py", ".m", ".r", ".ps1", ".bat", ".cmd") for name in files):
-        raise invalid("No supported script files found in this folder")
+    found = scripts.macros(files)
+    options = scripts.choices(files)
+    if not options:
+        raise invalid("There's nothing to run in here", "A preset needs a STAR-CCM+ macro (.java), a shell or Slurm script, or a Python script.")
+    if chosen is not None and chosen not in options and chosen != "":
+        raise invalid("That file can't start the package", str(chosen))
+    entry = chosen if chosen is not None else scripts.job_script(files) if scripts.job_does_more(files) else scripts.entry_macro(files) if found else scripts.program_to_start(files)
+    unclear = chosen is None and not entry and (not found or any(scripts.solves(c) for c in found.values()))
+    program = bool(entry) and scripts.is_program(entry)
     spec = {k: v for k, v in runs.DEFAULTS.items() if k not in ("name", "sim", "email")}
-    spec.update(kind="single", mesh=True, iterations=1000, custom_scripts=files, custom_macros=[])
-    if "userParamsSweep.csv" in files:
+    notes, job = [], scripts.job_script(files)
+    if job:
+        settings, notes = scripts.job_settings(files[job], program)
+        spec.update(settings)
+    table = next((n for n in files if PurePosixPath(n).name == "userParamsSweep.csv"), None)
+    if table:
         try:
-            table = _read_csv(files["userParamsSweep.csv"])
-            spec.update(kind="sweep", columns=table["columns"], rows=table["rows"])
-        except PaceError:
-            pass
-    if "slurmSubmitJob_aoasweep.sh" in files and spec.get("kind") == "sweep":
-        try:
-            settings, _ = _sbatch(files["slurmSubmitJob_aoasweep.sh"], len(spec["rows"]))
-            spec.update(settings)
-        except PaceError:
-            pass
+            spec.update(_read_csv(files[table]))
+        except PaceError as exc:
+            notes.append(f"userParamsSweep.csv couldn't be used as the case table: {exc.title}. {exc.help}".strip())
+    reached, todo = set(), [entry] if entry in found else []     # everything the starting macro leads to
+    while todo:
+        at = todo.pop()
+        reached.add(at)
+        todo += [n for n in found if n not in reached and at in scripts.started_by(n, found)]
+    # A macro that nothing else starts is probably something new. Settings can run first; a second
+    # solver or mesh macro needs a person to decide.
+    loose, first = [], []
+    if not program:
+        loose = [n for n in found if n not in reached and not (entry and scripts.started_by(n, found))]
+        if not entry:
+            loose = [n for n in loose if PurePosixPath(n).stem not in runs.RESERVED_MACROS]
+        first = [n for n in loose if not scripts.solves(found[n]) and not scripts.meshes(found[n])]
+        mesh = [n for n in loose if scripts.meshes(found[n]) and not scripts.solves(found[n])]
+        if entry and len(mesh) == 1 and not any(scripts.meshes(found[n]) for n in reached):
+            first += mesh                                        # nothing else builds the mesh, so it has to come first
+        for n in loose:
+            if n not in first and not unclear:
+                notes.append(f"{n} won't run unless you tick it below." if entry else f"{n} meshes or solves by itself, and a normal simulation already does that. Tick it only if you mean to.")
+        for n in options:
+            if scripts.is_program(n) and n != job and not unclear:
+                notes.append(f"{n} is kept with the preset but doesn't run. If it should, choose it above, or start it from the job script.")
+    spec.update(kind="scripts" if entry else "sweep" if spec["rows"] else "single", mesh=True, iterations=1000,
+                custom_scripts=files, custom_macros=first, entry=entry)
     spec = validate_spec(spec)
-    name = str(folder).replace("_", " ").replace("-", " ").strip() or "Custom scripts"
-    description = f"Custom script package · {len(files)} file(s)"
-    return {"folder": str(folder), "name": name[:60], "description": description,
-            "job_name": "", "spec": spec, "macro_candidates": _macro_candidates(files)}
+    name = str(folder).replace("_", " ").replace("-", " ").strip(" .") or PurePosixPath(entry or options[0]).stem
+    return {"folder": str(folder), "name": name[:60], "job_name": "", "spec": spec, "macro_candidates": sorted(loose, key=str.casefold), "entry": entry,
+            "description": ("" if unclear else f"Runs {PurePosixPath(entry).name} and its files as written" if entry else
+                            f"Normal simulation with {len(first)} custom macro(s) before the solver")[:200],
+            "options": options, "unclear": unclear,
+            "notes": notes + scripts.warnings(files, entry), "found": scripts.settings_found(files), "changed": scripts.changed(files)}
 
 
-def inspect_files(files):
-    groups = defaultdict(dict)
+def reread(body):
+    """The same package again, with the person's choice of what starts it."""
+    files, folder, entry = body.get("files"), str(body.get("folder", ""))[:240], body.get("entry")
+    if not isinstance(files, dict) or not isinstance(entry, str) or any(not isinstance(v, str) for v in files.values()):
+        raise invalid("Import the package again")
+    return _run_as_written(files, PurePosixPath(folder or "."), entry)
+
+
+def shared_preset(files):
+    """A preset file a teammate saved from the app, or None."""
+    if len(files) != 1 or next(iter(files)).suffix.lower() != ".json":
+        return None
+    try:
+        saved = json.loads(next(iter(files.values())))
+        name, spec = saved["name"], saved["spec"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(name, str) or not isinstance(spec, dict):
+        return None
+    spec = validate_spec({k: v for k, v in spec.items() if k in runs.DEFAULTS})
+    own = spec.get("custom_scripts") or {}
+    return {"folder": "Shared preset", "name": name[:60], "job_name": "", "spec": spec, "macro_candidates": spec.get("custom_macros", []),
+            "entry": spec.get("entry", ""), "description": str(saved.get("description", ""))[:200], "options": [], "unclear": False, "notes": [],
+            "found": scripts.settings_found(own), "changed": scripts.changed(own)}
+
+
+def inspect_files(files, skipped=None):
+    skipped = skipped or {}
+    shared = shared_preset(files)
+    if shared:
+        return {"candidates": [shared], "rejected": []}
+    # A package is the highest folder that holds something runnable, with everything below it. If the
+    # macros sit in one place and the job script in another, they still belong together.
+    def tops(paths):
+        out = []
+        for path in sorted(paths, key=lambda p: len(p.parts)):
+            if not any(r in path.parents for r in out):
+                out.append(path.parent)
+        return out
+    java, programs = tops(p for p in files if p.suffix.lower() == ".java"), tops(p for p in files if scripts.is_program(p.name))
+    roots = java or programs
+    if len(roots) == 1 and files:
+        everything = [p.parent.parts for p in files]
+        shared_parts = []
+        for level in zip(*everything):
+            if len(set(level)) > 1:
+                break
+            shared_parts.append(level[0])
+        roots = [PurePosixPath(*shared_parts)]
+    elif roots:
+        roots = tops([r / "x" for r in roots])
+    if not roots:
+        raise invalid("There's nothing to run in here", "A preset needs a STAR-CCM+ macro (.java), a shell or Slurm script, or a Python script. "
+                      "Choose the ZIP, folder or files that contain it.")
+    inside = lambda path: next((r for r in roots if r in path.parents), None)
+    groups, left_out = defaultdict(dict), defaultdict(list)
     for path, text in files.items():
-        groups[path.parent][path.name] = text
-    candidates, rejected = [], []
-    fingerprints = set()
-    for folder, group in sorted(groups.items(), key=lambda x: str(x[0])):
-        if not any(PurePosixPath(name).suffix.lower() in (".java", ".sh", ".bash", ".py", ".m", ".r", ".ps1", ".bat", ".cmd") for name in group):
+        root = inside(path)
+        if root is None:
             continue
+        name = path.relative_to(root).as_posix()
+        if re.fullmatch(scripts.FILE_NAME, name) and not name.startswith("-"):
+            groups[root][name] = text
+        else:
+            left_out[root].append(f"{name} (rename it with plain letters and numbers)")
+    for path, why in skipped.items():
+        root = inside(path)
+        if root is not None:
+            left_out[root].append(f"{path.relative_to(root).as_posix()} ({why})")
+    candidates, rejected = [], []
+    for folder, group in sorted(groups.items(), key=lambda x: str(x[0])):
         try:
             candidate = _translate(group, folder)
-        except PaceError as exc:
+        except PaceError:
             try:
-                candidate = _translate_custom(group, folder)
-            except PaceError as custom_exc:
-                rejected.append({"folder": str(folder), **custom_exc.as_dict()})
+                candidate = _run_as_written(group, folder)
+            except PaceError as exc:
+                rejected.append({"folder": str(folder), **exc.as_dict()})
                 continue
-        fingerprint = hashlib.sha256(json.dumps(
-            {"spec": candidate["spec"], "macro_candidates": candidate["macro_candidates"]},
-            sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
-        if fingerprint not in fingerprints:
-            fingerprints.add(fingerprint)
-            candidates.append(candidate)
-    if not candidates and not rejected:
-        raise invalid("No team script set found", "Choose a ZIP or folder with the Java macros, Slurm script and userParamsSweep.csv together.")
+        if left_out[folder]:
+            candidate["notes"].append("Left out: " + ", ".join(left_out[folder][:12]) + ". If the scripts read these, put them in your scratch folder and use the full path.")
+        candidates.append(candidate)
     return {"candidates": candidates, "rejected": rejected}

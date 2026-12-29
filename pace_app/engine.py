@@ -1,6 +1,7 @@
 """The PACE engine: job scripts, STAR-CCM+ macros and log parsing."""
 import math
 import re
+import shlex
 from functools import lru_cache
 from pathlib import Path
 
@@ -10,12 +11,26 @@ JOBS = Path(__file__).resolve().parent / "jobs"          # everything that is se
 
 MESH_JAVA = """package macro;
 
+import java.util.*;
+
 import star.common.*;
 import star.meshing.*;
 
 public class mesh extends StarMacro {
+
   public void execute() {
-    getActiveSimulation().get(MeshPipelineController.class).generateVolumeMesh();
+    execute0();
+  }
+
+  private void execute0() {
+
+    Simulation simulation_0 = 
+      getActiveSimulation();
+
+    MeshPipelineController meshPipelineController_0 = 
+      simulation_0.get(MeshPipelineController.class);
+
+    meshPipelineController_0.generateVolumeMesh();
   }
 }
 """
@@ -672,14 +687,21 @@ def build_rbv_main(solver_controls=False, custom_macros=None):
     return src
 
 
-def build_rbv_sbatch(job, account, nodes, ntasks, mem, walltime, qos, array, email, module):
+def build_rbv_sbatch(job, account, nodes, ntasks, mem, walltime, qos, array, email, module,
+                     macro="mainScript.java", check="mainScript run mesh UpdateParamsaoasweep ExportReportsParams hardcopyPlots", resume=True, program="", inputs=()):
     """Akash's SLURM script with the sidebar settings, and cases directly in <folder>/case_N."""
+    launch = 'starccm+ -licpath 27100@ugslic2.ecs.gatech.edu -machinefile "$MACHINEFILE" -np "$NP" -batch "$MACROFILE" "$SIMFILE" > "$LOG" 2>&1 &'
+    after = ""
+    if program:
+        launch = (job_file("program.sh").replace("@@INPUTS@@", " ".join(inputs)) + f"PROGRAM={shlex.quote(program)}\necho scripts > pace_stage.txt\npace_start_program &")
+        after = 'if [ "$STAR_EXIT" -eq 0 ]; then pace_collect_result || STAR_EXIT=1; fi\n\n'
     sets = {"job-name": job, "account": account, "nodes": nodes, "ntasks-per-node": ntasks,
             "mem-per-cpu": f"{int(mem)}M", "time": walltime, "qos": qos, "array": array,
             "output": "case_%a/slurm-%A_%a.out", "mail-user": email}
     out = re.sub(r"^#SBATCH --([a-z-]+)=.*$",
                  lambda m: f"#SBATCH --{m.group(1)}={sets[m.group(1)]}" if m.group(1) in sets else m.group(0),
-                 job_file("rbv_run.sbatch").replace("@@MACHINEFILE@@\n", machinefile_block()), flags=re.M)
+                 job_file("rbv_run.sbatch").replace("@@MACHINEFILE@@\n", machinefile_block()).replace("@@MACRO@@", macro)
+                 .replace("@@CHECK@@", check).replace("@@LAUNCH@@", launch).replace("@@AFTER@@", after).replace("@@RESUME@@", str(int(resume))), flags=re.M)
     out = out.replace("${SLURM_SUBMIT_DIR}/Results/case_", "${SLURM_SUBMIT_DIR}/case_")
     out = re.sub(r"^module load starccmplus/\S+", "module load " + module, out, flags=re.M)
     out = out.replace("\r\n", "\n")

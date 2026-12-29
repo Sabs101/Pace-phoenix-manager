@@ -16,7 +16,7 @@ import shlex
 import time
 from pathlib import Path
 
-from . import engine
+from . import engine, scripts
 from .cluster import PaceError, exists, read_text, write_text
 
 HERE = Path(__file__).resolve().parent
@@ -25,7 +25,10 @@ NODE_MEMORY_MB = 187_000        # 24 cores x 7,500 MB runs on a standard node; 2
 MAX_CASES = 500
 DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 FOLDER = r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*"          # a folder inside scratch, such as RBV/landing
-KINDS = ("single", "sweep", "mesh", "rbv", "continuation")
+# Macros the app plays itself. A team macro with one of these names can only run inside its own package.
+RESERVED_MACROS = {"PaceCase", "SavePlots", "BetaContinuation", "mainScript", "run", "mesh",
+                   "UpdateParamsaoasweep", "ExportReportsParams", "hardcopyPlots"}
+KINDS = ("single", "sweep", "mesh", "rbv", "continuation", "scripts")
 
 DEFAULTS = {
     "kind": "single", "name": "", "sim": "", "folder": RUNS, "iterations": 1000, "use_file_stopping": False, "mesh": True, "columns": [], "rows": [], "planned": [],
@@ -33,7 +36,7 @@ DEFAULTS = {
     "nodes": 1, "cores": 24, "memory": 7500, "at_once": 4, "module": "starccmplus/20.02",
     "cfl": "file", "cfl_value": 50.0, "cfl_ramp": 200,
     "save_plots": True, "plots": "", "reports": "", "scene_macro": False,
-    "custom_scripts": {}, "custom_macros": [],
+    "custom_scripts": {}, "custom_macros": [], "entry": "",
     "stages": [], "stage_parameter": "", "stage_switch_model": False,
     "beta_name": "Beta", "beta_start": None, "beta_end": 10.0, "beta_step": 1.0,
     "beta_min": 800, "beta_max": 2000, "beta_fixed": False, "beta_keep": False,
@@ -60,9 +63,8 @@ def read_spec(data):
         name = raw_name.replace("\\", "/")
         parts = name.split("/")
         if (not name or len(name) > 240 or name.startswith("/") or any(p in ("", ".", "..") for p in parts)
-                or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", name)
-                or Path(name).suffix.lower() not in (".java", ".sh", ".bash", ".py", ".m", ".r", ".ps1", ".bat", ".cmd", ".csv", ".properties", ".json", ".txt")):
-            raise PaceError("A custom script file name is invalid", "Use plain text Java, shell, Python, MATLAB, R, CSV or properties files.", code="field", detail="custom_scripts")
+                or not re.fullmatch(scripts.FILE_NAME, name) or name.startswith("-")):
+            raise PaceError("A custom script file name is invalid", "Use letters, numbers, spaces, dots, dashes and underscores.", code="field", detail="custom_scripts")
         if "\x00" in content:
             raise PaceError("A custom script contains binary data", code="field", detail="custom_scripts")
         size = len(content.encode("utf-8"))
@@ -78,14 +80,12 @@ def read_spec(data):
     if not isinstance(raw_macros, list) or len(raw_macros) > 30 or any(not isinstance(x, str) for x in raw_macros):
         raise PaceError("The selected custom macros are invalid", code="field", detail="custom_macros")
     custom_macros = []
-    reserved_macro_classes = {"PaceCase", "SavePlots", "BetaContinuation", "mainScript", "run", "mesh",
-                              "UpdateParamsaoasweep", "ExportReportsParams", "hardcopyPlots"}
     for macro in raw_macros:
         macro = macro.replace("\\", "/")
         source = custom_scripts.get(macro)
         stem = Path(macro).stem if isinstance(macro, str) else ""
-        if (not source or len(macro) > 240 or not macro.lower().endswith(".java") or stem in reserved_macro_classes
-                or not re.search(r"\bclass\s+" + re.escape(stem) + r"\s+extends\s+StarMacro\b", source)):
+        if (not source or len(macro) > 240 or not macro.lower().endswith(".java") or (stem in RESERVED_MACROS and spec["kind"] != "scripts") or stem == "PaceScripts"
+                or "," in macro or macro not in scripts.macros({macro: source})):
             raise PaceError("A selected custom macro is not a runnable STAR-CCM+ macro", str(macro), code="field", detail="custom_macros")
         if stem == "SolverControls" and spec.get("cfl", "file") != "file":
             raise PaceError("This preset already generates SolverControls.java", "Keep CFL set to the simulation file to use your custom SolverControls macro, or rename the custom macro.", code="field", detail="custom_macros")
@@ -105,7 +105,7 @@ def read_spec(data):
     required_numbers = {"hours", "nodes", "cores", "memory"}
     if spec["kind"] in ("single", "sweep") and not spec["use_file_stopping"]:
         required_numbers.add("iterations")
-    if spec["kind"] in ("sweep", "rbv"):
+    if spec["kind"] in ("sweep", "rbv", "scripts"):
         required_numbers.add("at_once")
     if spec["kind"] in ("single", "sweep", "rbv", "continuation"):
         if spec["cfl"] in ("ramp", "fixed"):
@@ -173,7 +173,15 @@ def read_spec(data):
     if not re.fullmatch(r"[^@\s,;'\"]+@[^@\s,;'\"]+\.[A-Za-z]{2,}", spec["email"]):
         raise PaceError("Enter an email address", "PACE sends one message when the run ends.", code="field", detail="email")
 
-    if spec["kind"] in ("sweep", "rbv"):
+    if spec["kind"] == "scripts":
+        spec["cfl"] = "file"                                     # the scripts decide everything about the solver
+        spec["entry"] = str(spec["entry"]).replace("\\", "/")
+        if spec["entry"] not in scripts.choices(custom_scripts):
+            raise PaceError("Choose the file that starts the scripts", "Import the script package again.", code="field", detail="entry")
+        spec["custom_macros"] = [m for m in custom_macros if m != spec["entry"]]
+    else:
+        spec["entry"] = ""
+    if spec["kind"] in ("sweep", "rbv") or (spec["kind"] == "scripts" and spec["rows"]):
         raw_columns = spec["columns"]
         _read_table(spec)
         # Validate the complete original table even when submitting only its first case.
@@ -286,8 +294,8 @@ def _read_table(spec):
 
 
 def case_numbers(spec):
-    if spec["kind"] in ("sweep", "rbv"):
-        return list(range(len(spec["rows"])))
+    if spec["kind"] in ("sweep", "rbv", "scripts"):
+        return list(range(max(1, len(spec["rows"]))))
     if spec["kind"] == "continuation" and spec["outer_name"]:
         return list(range(round((spec["outer_end"] - spec["outer_start"]) / spec["outer_step"]) + 1))
     return [0]
@@ -300,7 +308,7 @@ def _fill(text, values):
     return text
 
 
-def build_watcher(spec, cases, script, watcher, header=None):
+def build_watcher(spec, cases, script, watcher, header=None, tries=None):
     """The helper job that sends an interrupted case back in. header keeps an older run's own #SBATCH lines."""
     free = spec["queue"] == "embers"
     header = header or "\n".join(["#!/bin/bash", f"#SBATCH --job-name={'pace-rbv-recovery' if watcher.startswith('rbv') else 'pace-recover'}",
@@ -309,7 +317,7 @@ def build_watcher(spec, cases, script, watcher, header=None):
     # Paid time is the team's money, so the app resubmits far fewer times there.
     return _fill(header + "\n" + engine.job_file("recover.sbatch"), {
         "SCRIPT": script, "WATCHER": watcher, "AT_ONCE": max(1, min(spec["at_once"], cases)), "NEEDS_SAVE": int(script == "rbv_run.sbatch"),
-        "STUCK": 10 if free else 2, "TRIES": 100 if free else 2, "CLEAN_SUBMIT_ENV": engine.CLEAN_SUBMIT_ENV})
+        "STUCK": 10 if free else 2, "TRIES": min(tries or 100, 100 if free else 2), "CLEAN_SUBMIT_ENV": engine.CLEAN_SUBMIT_ENV})
 
 
 def build_files(spec, scene_macro=None):
@@ -318,10 +326,29 @@ def build_files(spec, scene_macro=None):
     job = re.sub(r"[^A-Za-z0-9_.-]+", "-", spec["name"]).strip("-.")[:40] or "pace-run"
     walltime = f"{spec['hours']}:00:00"
     array = f"0-{len(cases) - 1}%{spec['at_once']}"
-    table = ("ID," + ",".join(spec["columns"]) + "\n" + "".join(f"{i}," + ",".join(r) + "\n" for i, r in enumerate(spec["rows"]))) if spec["kind"] in ("sweep", "rbv") else ""
+    table = ("ID," + ",".join(spec["columns"]) + "\n" + "".join(f"{i}," + ",".join(r) + "\n" for i, r in enumerate(spec["rows"]))) if spec["kind"] in ("sweep", "rbv", "scripts") and spec["rows"] else ""
     files = {}
     custom_files = {f"team_scripts/{name}": content for name, content in spec.get("custom_scripts", {}).items()}
     custom_macros = [f"team_scripts/{name}" for name in spec.get("custom_macros", [])]
+
+    if spec["kind"] == "scripts":
+        entry, program = spec["entry"], scripts.is_program(spec["entry"])
+        resume = scripts.can_resume(spec["custom_scripts"], entry)
+        files["PaceScripts.java"] = engine.job_file("PaceScripts.java")
+        files["PaceReports.java"] = engine.build_export_reports([]).replace("class ExportReportsParams ", "class PaceReports ")
+        files["PacePlots.java"] = engine.build_save_plots(["*"], 1600, 900).replace("class SavePlots ", "class PacePlots ")
+        files["pace_case.properties"] = "".join(f"{k}={v}\n" for k, v in {
+            "entry": spec["entry"], "custom_macros": ",".join(spec["custom_macros"]),
+            "solves": "true" if any(map(scripts.solves, scripts.macros(spec["custom_scripts"]).values())) else "false"}.items())
+        if table:
+            files["userParamsSweep.csv"] = table
+        files["pace_job.sbatch"] = engine.build_rbv_sbatch(job, spec["account"], spec["nodes"], spec["cores"], spec["memory"], walltime, spec["queue"],
+                                                           array, spec["email"], spec["module"], resume=resume and not program,
+                                                           **({"macro": "team_scripts/" + entry, "check": "", "program": entry, "inputs": scripts.input_names(spec["custom_scripts"], entry)}
+                                                              if program else {"macro": "PaceScripts.java", "check": "PaceScripts"}))
+        files["recover.sbatch"] = build_watcher(spec, len(cases), "pace_job.sbatch", "recover.sbatch", tries=None if resume else 10)
+        files.update(custom_files)
+        return files, "pace_job.sbatch", "recover.sbatch"
 
     if spec["kind"] == "rbv":
         for name in engine.RBV_MACROS:
@@ -417,7 +444,9 @@ def check(cluster, spec):
         add("stop", "The .sim file is empty or incomplete", "Upload it again.")
         return items
     meshing = spec["kind"] in ("mesh", "rbv") or (spec["kind"] in ("single", "sweep") and spec["mesh"])
-    if not meshing and size < 60e6:
+    if spec["kind"] == "scripts":
+        add("ok", "File found on PACE", human(size))
+    elif not meshing and size < 60e6:
         add("warn", f"This file is small for a meshed simulation ({human(size)})", "If it isn't meshed yet, turn on \u201cBuild the mesh first\u201d.")
     elif meshing and size > 400e6:
         add("warn", f"This file may already be meshed ({human(size)})", "Building the mesh again takes extra time. Turn it off if you don't need it.")
@@ -429,7 +458,10 @@ def check(cluster, spec):
             f"The run could wait a very long time. Use {NODE_MEMORY_MB // spec['cores'] // 100 * 100:,} MB per core or less.")
     else:
         add("ok", "Memory fits a standard PACE computer", f"{memory / 1000:,.0f} GB")
-    if spec["kind"] in ("sweep", "rbv"):
+    if spec["kind"] == "scripts":
+        for text in scripts.warnings(spec["custom_scripts"], spec["entry"]):
+            add("warn", "Check the team scripts", text)
+    if spec["kind"] in ("sweep", "rbv") or (spec["kind"] == "scripts" and spec["rows"]):
         add("warn", "Compare these names with your .sim: " + ", ".join(spec["columns"]),
             "They must match its global parameters exactly, including capital letters. " +
             "A case with a name that doesn't match stops before meshing.")
@@ -575,9 +607,10 @@ link() {{ ln "$1" "$2" 2>/dev/null || cp "$1" "$2"; }}
 link {q(cluster.path(spec['sim']))} base.sim
 for i in {listed}; do
   mkdir -p case_$i
-  {'' if spec['kind'] == 'continuation' else 'link base.sim case_$i/case$i.sim'}
+  {'' if spec['kind'] == 'continuation' else 'cp --reflink=auto base.sim case_$i/case$i.sim' if spec['kind'] == 'scripts' else 'link base.sim case_$i/case$i.sim'}
+  {'cp -r team_scripts/. case_$i/' if spec['kind'] == 'scripts' else ''}
   if [ -f pace_case.properties ]; then cp pace_case.properties case_$i/; fi
-  if [ -f userParamsSweep.csv ]; then sed -n "1p;$((i+2))p" userParamsSweep.csv > case_$i/userParams.csv; fi
+  if [ -f userParamsSweep.csv ]; then cp userParamsSweep.csv case_$i/; sed -n "1p;$((i+2))p" userParamsSweep.csv > case_$i/userParams.csv; fi
 done
 # Publish the complete manifest before any job is allowed to start.
 {_control_lock()}
@@ -967,6 +1000,8 @@ def describe(case, run, now, queue_problem=False):
             return {"state": "meshing", "label": "Getting ready", "progress": 0.0, "minutes_left": None}
         if stage == "saving":
             return {"state": "saving", "label": "Saving", "progress": 1.0, "minutes_left": None}
+        if stage == "scripts" and it is None:
+            return {"state": "solving", "label": "Running team scripts", "progress": 0.0, "minutes_left": None}
         if stage == "solving" or it is not None:
             return {"state": "solving", "label": "Solving", "progress": progress, "minutes_left": minutes_left(case)}
         if stage == "meshing" or run.get("kind") in ("rbv", "mesh"):
