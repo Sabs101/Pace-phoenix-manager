@@ -122,6 +122,18 @@ button:disabled, button:disabled:hover { background: var(--ahead); border-color:
 .link { min-height: 0; padding: 4px 0; border: 0; background: none; color: var(--blue); font-weight: 600; font-size: 15px; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
 .link:hover { background: none; color: var(--blue-deep); text-decoration-thickness: 2px; }
 .link.danger { color: var(--red-deep); }
+/* Icon buttons: copy, rename, download, delete. */
+.tool { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 36px; height: 36px; min-height: 0; padding: 0; border: 0; background: none; color: var(--ink-2); vertical-align: middle; }
+.tool:hover { background: var(--ink); color: var(--paper); }
+.tool.danger { color: var(--red-deep); }
+.tool.danger:hover { background: var(--red-fill); color: var(--on-accent); }
+.tool:disabled, .tool:disabled:hover { background: none; }
+.tool svg { width: 20px; height: 20px; stroke-width: 2; }
+td button.tool { width: 36px; min-height: 0; height: 36px; padding: 0; }
+.tool.busy svg { display: none; }
+span.tool { visibility: hidden; }
+.tools { display: flex; align-items: center; justify-content: flex-end; gap: 4px; margin: -6px 0; }
+.tools .link { margin-right: 10px; }
 /* Team presets: one line of actions per row, with every Use button in the same place. */
 .presets td:first-child { min-width: 170px; }
 .presets td:nth-child(2) { width: 100%; }

@@ -1,8 +1,10 @@
 """Runs ON PACE, not on the laptop: the app sends this file as `python3 -c`.
 
 It uses only the standard library and stays compatible with old Python 3 versions.
-    status <folder holding the runs> [run id]     the state of every run in one trip; only reads
+    status <folder holding the runs> [run id]     the state of every run in one trip
+    sims <scratch>, folders <scratch>             find simulations, or results folders
     delete <scratch> <path> <file|folder|link>    remove one confirmed item
+    rename <scratch> <path> <kind> <new name>     rename one item
 """
 import glob
 import json
@@ -13,6 +15,7 @@ import stat
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 
 def command(args):
@@ -60,7 +63,7 @@ def past_jobs(user, wanted):
 
 
 def jobs_by_case(queue, history=""):
-    """{(run folder, case number): newest job}, from the live queue and Slurm's history,
+    """{(run folder, case number): newest job, job id: that job}, from the live queue and Slurm's history,
     plus every job in the queue right now."""
     found, watchers, queued = {}, set(), []
     for live, out in ((False, history), (True, queue)):
@@ -82,7 +85,7 @@ def jobs_by_case(queue, history=""):
                 continue
             old = found.get(key)
             if old is None or live or order(job) > order(old["id"]):
-                found[key] = {"id": job, "state": state.split()[0].rstrip("+"), "elapsed": elapsed, "live": live,
+                found[key] = found[job] = {"id": job, "state": state.split()[0].rstrip("+"), "elapsed": elapsed, "live": live,
                               "reason": parts[5] if live and len(parts) > 5 else ""}
     return found, watchers, queued
 
@@ -155,35 +158,50 @@ def sweep_points(d, spec):
     return len(done), total
 
 
+def listing(path):
+    """{name: entry} for a folder, read once. Asking PACE's disks for the same folder again and again is what's slow."""
+    try:
+        with os.scandir(path) as entries:
+            return {e.name: e for e in entries}
+    except OSError:
+        return {}
+
+
 def case_state(folder, number, kind="existing", strict=False, spec=None, brief=False):
     d = os.path.join(folder, "case_%d" % number)
+    here = listing(d)
+
+    def size(name):
+        try:
+            return here[name].stat().st_size if here[name].is_file() else 0
+        except (OSError, KeyError):
+            return 0
+
+    def changed(name):
+        try:
+            return here[name].stat().st_mtime
+        except (OSError, KeyError):
+            return None
+
+    def read(name, last=None):
+        return text(os.path.join(d, name), last) if name in here else ""
     info = {"case": number}
-    stage = text(os.path.join(d, "pace_stage.txt")).split("\n")
+    stage = read("pace_stage.txt").split("\n")
     info["stage"] = stage[0].strip()
-    info["stage_at"] = stamp(os.path.join(d, "pace_stage.txt"))
+    info["stage_at"] = changed("pace_stage.txt")
     for line in stage[1:]:
         if line.startswith("from="):
             info["from"] = int(line[5:])
     flags = ["case_finished.flag", "sweep_finished.flag"] + ([] if strict or info["stage"] else ["reports.out"])
-    marked = any(os.path.exists(os.path.join(d, f)) for f in flags)
-    info["submission_pending"] = os.path.isfile(os.path.join(d, ".pace_submit_pending"))
-    info["last_job"] = text(os.path.join(d, ".pace_last_job")).strip()
-    info["watcher_missing"] = os.path.isfile(os.path.join(d, ".pace_watcher_missing"))
-    count = text(os.path.join(d, "resubmit_count")).strip()
+    marked = any(f in here for f in flags)
+    info["submission_pending"] = ".pace_submit_pending" in here
+    info["last_job"] = read(".pace_last_job").strip()
+    info["watcher_missing"] = ".pace_watcher_missing" in here
+    count = read("resubmit_count").strip()
     info["restarts"] = int(count) if count.isdigit() else 0
-    def nonempty(path):
-        try:
-            return os.path.isfile(path) and os.path.getsize(path) > 0
-        except OSError:
-            return False
-    if kind in ("rbv", "scripts"):
-        candidates = [p for p in glob.glob(os.path.join(d, "*@*.sim")) if re.search(r"@\d+\.sim$", p)]
-    elif kind == "continuation":
-        candidates = glob.glob(os.path.join(d, "*_beta.sim"))
-    else:
-        candidates = glob.glob(os.path.join(d, "*_checkpoint.sim"))
-    info["checkpoint"] = any(nonempty(p) for p in candidates if not os.path.basename(p).startswith("saving_"))
-    logs = [(stamp(p) or 0, p) for p in glob.glob(os.path.join(d, "starccm_*.log"))]
+    save = {"rbv": r"@\d+\.sim$", "scripts": r"@\d+\.sim$", "continuation": r"_beta\.sim$"}.get(kind, r"_checkpoint\.sim$")
+    info["checkpoint"] = any(re.search(save, n) and not n.startswith("saving_") and size(n) for n in here)
+    logs = [(changed(n) or 0, n) for n in here if n.startswith("starccm_") and n.endswith(".log")]
     if logs and kind == "continuation":
         info["log_at"] = max(logs)[0]
         info["stage"] = info["stage"] or "solving"               # its macro doesn't write a stage file
@@ -191,19 +209,13 @@ def case_state(folder, number, kind="existing", strict=False, spec=None, brief=F
         info["points"], info["points_total"] = done, total
     elif logs and not (brief and marked):                        # the list doesn't show a finished case's iterations
         info["log_at"], newest = max(logs)
-        hits = PROGRESS.findall(text(newest, 40000))
+        hits = PROGRESS.findall(read(newest, 40000))
         if hits:
             info["iteration"], info["iterations"] = int(hits[-1][0]), int(hits[-1][1])
             if hits[-1][2]:
                 info["hours_left"] = float(hits[-1][2])
-    files = []
-    for pattern in ("*_solved.sim", "*_meshed.sim", "*_beta.sim"):
-        for p in glob.glob(os.path.join(d, pattern)):
-            try:
-                if not os.path.basename(p).startswith("saving_") and nonempty(p):
-                    files.append({"name": os.path.basename(p), "size": os.path.getsize(p)})
-            except OSError:
-                pass
+    files = [{"name": n, "size": size(n)} for end in ("_solved.sim", "_meshed.sim", "_beta.sim") for n in sorted(here)
+             if n.endswith(end) and not n.startswith(("saving_", ".")) and size(n)]
     info["results"] = files
     if strict:
         expected = ("case_beta.sim" if kind == "continuation" else
@@ -213,8 +225,81 @@ def case_state(folder, number, kind="existing", strict=False, spec=None, brief=F
         saved = bool(files)
     info["finished"] = marked and saved
     info["result_missing"] = marked and not saved
-    info["invalid"] = not_numbers(d) if info["finished"] else []
+    info["invalid"] = not_numbers(d) if info["finished"] and "reports.out" in here else []
     return info
+
+
+def case_numbers(folder):
+    return sorted(int(n[5:]) for n in listing(folder) if re.match(r"^case_\d+$", n))
+
+
+def manifest_of(folder):
+    try:
+        run = json.loads(text(os.path.join(folder, "run.json")))
+        return run if isinstance(run, dict) else None
+    except ValueError:
+        return None
+
+
+def as_id(name):
+    """A folder name as the app writes it in pace_runs."""
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name or "").strip()).strip(".") or "Results"
+
+
+def shown_name(folder, scratch):
+    """What to call a run from its folder. The original app kept cases in <name>/Results."""
+    leaf, above = os.path.basename(folder), os.path.dirname(folder)
+    return os.path.basename(above) if leaf.lower() == "results" and within(above, scratch) and above != scratch else leaf
+
+
+def point(link, target):
+    """Make a shortcut point somewhere, replacing an old one in a single step."""
+    new = "%s.%d.new" % (os.path.join(os.path.dirname(link), "." + os.path.basename(link)), os.getpid())
+    os.symlink(target, new)
+    try:
+        os.replace(new, link)
+    except OSError:
+        os.unlink(new)
+        raise
+
+
+def mend(root):
+    """Runs kept elsewhere are shortcuts in pace_runs. If someone renames the folder (Globus, a terminal),
+    the shortcut points at nothing and the run would disappear. Find the folder again: it sits next to where
+    it was, and its run.json still has the old name. Returns the shortcuts nothing could be found for."""
+    root = os.path.realpath(root)
+    broken, linked = {}, set()
+    for name, entry in listing(root).items():
+        if entry.is_symlink() and not name.startswith("."):
+            if os.path.isdir(entry.path):
+                linked.add(os.path.realpath(entry.path))
+            else:
+                broken[name] = os.path.join(root, os.readlink(entry.path))
+    lost, near = [], {}
+    for name, old in sorted(broken.items()):
+        gone, rest = os.path.normpath(old), ""                   # the renamed part may be a folder above the run's own
+        while not os.path.isdir(os.path.dirname(gone)):
+            gone, rest = os.path.dirname(gone), os.path.join(os.path.basename(gone), rest)
+        place = (os.path.dirname(gone), rest)
+        if place not in near:
+            near[place] = []
+            for entry in listing(place[0]).values():
+                folder = os.path.join(entry.path, rest).rstrip("/")
+                if entry.is_dir(follow_symlinks=False) and os.path.isfile(os.path.join(folder, "run.json")):
+                    near[place].append((os.path.realpath(folder), as_id((manifest_of(folder) or {}).get("name"))))
+        matches = [f for f, was in near[place] if was in (name, re.sub(r"_\d+$", "", name), as_id(shown_name(old, os.path.dirname(root))))]
+        free = [f for f in matches if f not in linked]
+        try:
+            if len(free) == 1:
+                point(os.path.join(root, name), free[0])
+                linked.add(free[0])
+            elif matches and not free:
+                os.unlink(os.path.join(root, name))              # already listed under its new name
+            else:
+                lost.append({"id": name, "was": shown_name(old, os.path.dirname(root))})
+        except OSError:
+            lost.append({"id": name, "was": shown_name(old, os.path.dirname(root))})
+    return lost
 
 
 def status(root, only=""):
@@ -222,20 +307,31 @@ def status(root, only=""):
     queue, problem = live_jobs(user)
     runs, known = [], set()
     scratch = os.path.realpath(os.path.dirname(os.path.normpath(root)))
-    for manifest in glob.glob(os.path.join(root, only or "*", "run.json")):
-        folder = os.path.realpath(os.path.dirname(manifest))
-        try:
-            run = json.loads(text(manifest))
-        except ValueError:
+    lost = [] if only and os.path.isdir(os.path.join(root, only)) else mend(root)
+    for name in [only] if only else sorted(n for n in listing(root) if not n.startswith(".")):
+        folder = os.path.realpath(os.path.join(root, name))
+        run = manifest_of(folder)
+        if run is None or folder in known:                       # two shortcuts to one folder are one run
             continue
-        run["id"] = os.path.basename(os.path.dirname(manifest))
+        run["id"] = name
         run["full_path"] = folder
         run["where"] = inside(folder, scratch) or folder
+        if not run.get("spec"):                                  # made outside the app: the folder is the truth
+            run["cases"] = case_numbers(folder) or run.get("cases", [])
+        leaf = os.path.basename(folder)
+        if not run.get("spec") or (run.get("folder") and os.path.basename(run["folder"]) != leaf):
+            run["name"] = shown_name(folder, scratch)                                   # follow a rename
         known.add(folder)
         run["_folder"] = folder
-        run["_states"] = [case_state(folder, number, run.get("kind", "existing"), bool(run.get("spec")), run.get("spec"), not only)
-                          for number in run.get("cases", [])]
         runs.append(run)
+
+    # Most of the time goes on waiting for the disks, so look at several cases at once.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for run in runs:
+            run["_states"] = [pool.submit(case_state, run["_folder"], n, run.get("kind", "existing"), bool(run.get("spec")), run.get("spec"), not only)
+                              for n in run.get("cases", [])]
+        for run in runs:
+            run["_states"] = [f.result() for f in run["_states"]]
 
     # Only cases that are neither finished nor in the queue need Slurm's history, plus
     # their finished neighbours, whose run times are used to estimate the time left.
@@ -246,7 +342,7 @@ def status(root, only=""):
         if all(c["finished"] for c in states):
             continue
         for c in states:
-            if (run["_folder"], c["case"]) in live:
+            if (run["_folder"], c["case"]) in live or c["last_job"] in live:
                 continue
             if re.match(r"^\d+_\d+$", c["last_job"]):
                 wanted.append(c["last_job"])
@@ -267,6 +363,9 @@ def status(root, only=""):
             number = case["case"]
             case["job"] = jobs.get((folder, number))
             receipt = case.get("last_job", "")
+            if not case["job"] and receipt in jobs:              # Slurm still knows the folder by its old name
+                case["job"] = jobs[receipt]
+                known.update(j["folder"] for j in queued if j["id"] == receipt)
             if re.fullmatch(r"\d+_\d+", receipt) and (not case["job"] or order(case["job"]["id"]) < order(receipt)):
                 # Accounting can lag behind a submission or a recovery. Do not
                 # present an older, failed job as the current attempt.
@@ -285,10 +384,10 @@ def status(root, only=""):
             cases.append(case)
         run["cases"] = cases
     print(json.dumps({"now": time.time(), "runs": runs, "queue_problem": problem,
-                      "others": [] if only else others(queued, known, scratch)}))
+                      "lost": lost, "others": [] if only else others(queued, known, scratch)}))
 
 
-# ---------------------------------------------------------------- deleting
+# ---------------------------------------------------------------- deleting and renaming
 # Never follow a link. Refuse folders that active jobs use, and refuse if the queue can't be checked.
 def refuse(title, help="", code="bad_path"):
     raise ValueError(json.dumps({"title": title, "help": help, "code": code}))
@@ -301,24 +400,27 @@ def within(path, parent):
         return False
 
 
-def remove(root, requested, expected):
+def locate(root, requested, expected):
+    """(scratch, path, its lstat, kind) for one item the person picked, or a refusal."""
     root = os.path.realpath(root)
-    # Resolve only the parent: deleting a symlink unlinks it, not its target.
+    # Resolve only the parent: acting on a symlink means the link, not its target.
     parent = os.path.realpath(os.path.dirname(requested))
     path = os.path.join(parent, os.path.basename(requested))
     if not within(path, root) or path == root:
         refuse("That item is outside your scratch folder")
     if path in [os.path.join(root, name) for name in ("pace_runs", "pace_sims")]:
-        refuse("This top-level Pace folder is protected", "Open it and delete individual items instead.")
+        refuse("This top-level Pace folder is protected", "Open it and choose an item inside instead.")
     try:
         initial = os.lstat(path)
-        mode = initial.st_mode
     except FileNotFoundError:
         refuse("That item no longer exists", "Refresh the file list.", "missing")
-    kind = "link" if stat.S_ISLNK(mode) else "folder" if stat.S_ISDIR(mode) else "file"
+    kind = "link" if stat.S_ISLNK(initial.st_mode) else "folder" if stat.S_ISDIR(initial.st_mode) else "file"
     if expected != kind:
         refuse("The selected item has changed", "Refresh the file list and confirm again.", "changed")
+    return root, path, initial, kind
 
+
+def check_idle(path):
     # Query the live queue directly, including pending jobs, jobs from other
     # apps, and the recovery watcher. Do not rely on cached dashboard states.
     try:
@@ -340,13 +442,32 @@ def remove(root, requested, expected):
                 refuse("A running or queued job uses this location",
                        "Stop the job or wait for it and any recovery jobs to finish, then try again.", "busy")
     except (OSError, subprocess.SubprocessError):
-        refuse("Couldn't verify that the folder is idle", "PACE's queue must be reachable before deleting. Try again.", "busy")
+        refuse("Couldn't verify that the folder is idle", "PACE's queue must be reachable first. Try again.", "busy")
 
+
+def unchanged(path, initial):
+    current = os.lstat(path)
+    if (current.st_dev, current.st_ino, stat.S_IFMT(current.st_mode)) != (initial.st_dev, initial.st_ino, stat.S_IFMT(initial.st_mode)):
+        refuse("The selected item has changed", "Refresh and confirm again.", "changed")
+
+
+def shortcuts_into(root, path):
+    """[(shortcut in pace_runs, what it says, where it leads)] for every run kept at or below path."""
+    index, found = os.path.join(root, "pace_runs"), []
+    if os.path.isdir(index) and not os.path.islink(index):
+        for name in os.listdir(index):
+            alias = os.path.join(index, name)
+            if os.path.islink(alias) and within(os.path.realpath(alias), path):
+                found.append((alias, os.readlink(alias), os.path.realpath(alias)))
+    return found
+
+
+def remove(root, requested, expected):
+    root, path, initial, kind = locate(root, requested, expected)
+    check_idle(path)
     # rmtree on POSIX unlinks descendant symlinks instead of following them.
     # Refuse a folder delete if its identity changed between check and delete.
-    current = os.lstat(path)
-    if (current.st_dev, current.st_ino, stat.S_IFMT(current.st_mode)) != (initial.st_dev, initial.st_ino, stat.S_IFMT(mode)):
-        refuse("The selected item has changed", "Refresh and confirm again.", "changed")
+    unchanged(path, initial)
     if kind == "folder":
         # An in-progress upload would otherwise lose its destination mid-copy.
         for here, dirs, files in os.walk(path, followlinks=False):
@@ -355,15 +476,9 @@ def remove(root, requested, expected):
                        "Wait for the upload to finish, or remove the abandoned upload file before retrying.", "busy")
         # Record direct run shortcuts pointing into the deleted subtree while
         # they can still be resolved. Remove only these links after success.
-        index = os.path.join(root, "pace_runs")
-        aliases = []
-        if os.path.isdir(index) and not os.path.islink(index):
-            for name in os.listdir(index):
-                alias = os.path.join(index, name)
-                if os.path.islink(alias) and within(os.path.realpath(alias), path):
-                    aliases.append((alias, os.readlink(alias)))
+        aliases = shortcuts_into(root, path)
         shutil.rmtree(path)
-        for alias, destination in aliases:
+        for alias, destination, _ in aliases:
             if os.path.islink(alias) and os.readlink(alias) == destination:
                 os.unlink(alias)
     else:
@@ -371,20 +486,92 @@ def remove(root, requested, expected):
     return {"deleted": kind}
 
 
-def delete(*args):
+def rename(root, requested, expected, name):
+    """Give one item a new name in the same folder. Never replaces anything."""
+    root, path, initial, kind = locate(root, requested, expected)
+    parent = os.path.dirname(path)
+    new = os.path.join(parent, name)
+    if name in ("", ".", "..") or "/" in name or os.path.basename(new) != name:
+        refuse("That name can't be used", "Use letters, numbers, spaces, dots, dashes and underscores.", "field")
+    here = parent
+    while within(here, root) and here != root:                   # the app finds a run's files by their names
+        if os.path.isfile(os.path.join(here, "run.json")):
+            refuse("This is part of a run, so its name has to stay", "You can rename the run's own folder instead.", "field")
+        here = os.path.dirname(here)
+    if os.path.lexists(new):
+        refuse("There's already something called %s here" % name, "Choose another name.", "field")
+    if kind != "link":
+        check_idle(path)
+    if os.path.exists(path) and path.endswith(".uploading"):
+        refuse("This upload hasn't finished", "Wait for it, then try again.", "busy")
+    unchanged(path, initial)
+    aliases = shortcuts_into(root, path) if kind == "folder" else []
+    os.rename(path, new)
+    for alias, _, target in aliases:                             # keep runs listed that live in this folder
+        point(alias, new + target[len(path):])
+    return {"renamed": kind, "name": name}
+
+
+def answer(action, args, failed, detail):
     try:
-        result = remove(*args)
+        result = action(*args)
     except ValueError as exc:
         try:
             result = json.loads(str(exc))
         except ValueError:
-            result = {"title": "Couldn't delete the item", "help": "Refresh the file list and try again.", "code": "delete_failed"}
+            result = {"title": failed, "help": "Refresh the file list and try again.", "code": "failed"}
     except OSError as exc:
-        result = {"title": "PACE couldn't finish deleting the item",
-                  "help": "Some files may have been removed. Refresh the file list before retrying.",
-                  "code": "delete_failed", "detail": str(exc)[:300]}
+        result = {"title": failed, "help": detail, "code": "failed", "detail": str(exc)[:300]}
     print(json.dumps(result))
 
 
+# ---------------------------------------------------------------- finding things, in one trip
+def simulations(root):
+    """.sim files worth starting a run from: uploads, and anything near the top of scratch."""
+    found, skip = [], re.compile(r"@|_checkpoint|_solved|^saving_")
+    folders = [root] + [e.path for n, e in listing(root).items() if not n.startswith(".") and n != "pace_runs" and e.is_dir(follow_symlinks=False)]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for folder, entries in zip(folders, pool.map(listing, folders)):
+            for name, e in entries.items():
+                try:
+                    if name.lower().endswith(".sim") and not skip.search(name) and e.is_file():
+                        s = e.stat()
+                        found.append({"path": inside(e.path, root), "name": name, "size": s.st_size, "changed": s.st_mtime})
+                except OSError:
+                    pass
+    found.sort(key=lambda f: -f["changed"])
+    print(json.dumps({"sims": found[:200]}))
+
+
+def result_folders(root):
+    """Folders with case_0, case_1... inside, two levels deep, and whether the app lists them already."""
+    root = os.path.realpath(root)
+    known = {os.path.realpath(e.path) for e in listing(os.path.join(root, "pace_runs")).values() if manifest_of(e.path)}
+
+    def look(path):
+        entries, count = listing(path), 0
+        for n in entries:
+            count += bool(re.match(r"^case_\d+$", n))
+        return count, [e.path for n, e in entries.items() if not count and not n.startswith(".") and e.is_dir(follow_symlinks=False)]
+    level = [e.path for n, e in listing(root).items() if not n.startswith(".") and n not in ("pace_runs", "pace_sims") and e.is_dir(follow_symlinks=False)]
+    found = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for _ in range(2):
+            deeper = []
+            for path, (count, below) in zip(level, pool.map(look, level)):
+                if count:
+                    found.append({"path": inside(path, root), "cases": count, "changed": stamp(path), "added": os.path.realpath(path) in known})
+                deeper += below
+            level = deeper[:300]
+    found.sort(key=lambda f: (f["added"], -(f["changed"] or 0)))
+    print(json.dumps({"folders": found}))
+
+
 if __name__ == "__main__":
-    {"status": status, "delete": delete}[sys.argv[1]](*sys.argv[2:])
+    action, rest = sys.argv[1], sys.argv[2:]
+    if action == "delete":
+        answer(remove, rest, "PACE couldn't finish deleting the item", "Some files may have been removed. Refresh the file list before retrying.")
+    elif action == "rename":
+        answer(rename, rest, "PACE couldn't rename the item", "Refresh the file list and try again.")
+    else:
+        {"status": status, "sims": simulations, "folders": result_folders}[action](*rest)

@@ -66,6 +66,7 @@ class _File:
 class _Files:
     """The parts of an SFTP connection the app uses, on local folders."""
     stat, lstat, mkdir, remove, listdir = map(staticmethod, (os.stat, os.lstat, os.mkdir, os.remove, os.listdir))
+    normalize = staticmethod(lambda path: Path(path).resolve(strict=True).as_posix())
     posix_rename = staticmethod(os.replace)
 
     def open(self, path, mode="r", *_):
@@ -130,7 +131,7 @@ class PracticeCluster(Cluster):
         yield _Files()
 
     # ---- the few commands the app sends
-    def run(self, command, timeout=60):
+    def run(self, command, timeout=60, quick=False):
         if not self.on:
             self._transport()
         with BLOCK:
@@ -162,24 +163,24 @@ class PracticeCluster(Cluster):
         jobs = self._jobs()
         line = lambda j, live: "|".join([j["id"], j["name"], j["state"], self._elapsed(j), j["run"]] + ([""] if live else []))
         queue = "\n".join(line(j, True) for j in jobs if j["state"] in ("PENDING", "RUNNING"))
-        if action == "status":
+        if action in ("status", "sims", "folders"):
             history = "\n".join(line(j, False) for j in jobs)
             out = []
             old = remote.command, getattr(remote, "print", print)
             remote.command = lambda a: ((queue if a[0] == "squeue" else history if a[0] == "sacct" else self.username), "")
             remote.print = out.append
             try:
-                remote.status(*rest)
+                {"status": remote.status, "sims": remote.simulations, "folders": remote.result_folders}[action](*rest)
             finally:
                 remote.command, remote.print = old
             return "\n".join(out), "", 0
-        if action == "delete":
+        if action in ("delete", "rename"):
             where = "\n".join(f"{j['id']}|{j['run']}" for j in jobs if j["state"] in ("PENDING", "RUNNING"))
             old, remote.subprocess = remote.subprocess, SimpleNamespace(
                 run=lambda *_, **__: SimpleNamespace(returncode=0, stdout=where.encode(), stderr=b""),
                 check_output=lambda *_, **__: self.username.encode(), PIPE=None, SubprocessError=subprocess.SubprocessError)
             try:
-                result = remote.remove(*rest)
+                result = (remote.remove if action == "delete" else remote.rename)(*rest)
             except ValueError as exc:
                 result = json.loads(str(exc))
             finally:

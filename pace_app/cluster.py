@@ -60,7 +60,7 @@ class Cluster:
         self.host, self.port = host.strip() or DEFAULT_HOST, int(port)
         self.known_hosts = Path(known_hosts or Path.home() / ".pace-app" / "known_hosts")
         self.client = None
-        self.scratch = ""
+        self.scratch = self._search_path = ""
         self._idle, self._idle_lock = [], threading.Lock()      # file channels ready to be used again
 
     # ---- signing in -------------------------------------------------------
@@ -140,11 +140,16 @@ class Cluster:
         return self.client.get_transport()
 
     # ---- commands ---------------------------------------------------------
-    def run(self, command, timeout=60):
-        """Run a command in a login shell. Returns (output, errors, exit status)."""
+    def run(self, command, timeout=60, quick=False):
+        """Run a command in a login shell. Returns (output, errors, exit status).
+
+        Starting a login shell loads PACE's whole environment, which is slow. quick=True uses a plain
+        shell with the search path remembered from signing in: enough for Python and the queue commands."""
         # A missing PACE home folder breaks Slurm and STAR-CCM+, so fall back to scratch.
         fallback = shlex.quote(self.scratch or "/tmp")
-        wrapped = "bash -lc " + shlex.quote(f'[ -d "$HOME" ] || export HOME={fallback}; {command}')
+        plain = quick and self._search_path
+        shell, setup = ("bash -c ", f"export PATH={shlex.quote(self._search_path)}; ") if plain else ("bash -lc ", "")
+        wrapped = shell + shlex.quote(setup + f'[ -d "$HOME" ] || export HOME={fallback}; {command}')
         channel = self._transport().open_session(timeout=15)
         channel.settimeout(15)
         out, err = bytearray(), bytearray()
@@ -177,8 +182,10 @@ class Cluster:
 
     def _find_scratch(self):
         out, _, _ = self.run('[ -d "$HOME" ] || echo "no home: $HOME"; p=$(readlink -f "$HOME/scratch" 2>/dev/null); '
-                             '[ -d "$p" ] || p=$(ls -d /storage/scratch1/*/"$USER" 2>/dev/null | head -n 1); echo "$p"')
+                             'echo "search path: $PATH"; [ -d "$p" ] || p=$(ls -d /storage/scratch1/*/"$USER" 2>/dev/null | head -n 1); echo "$p"')
         lines = [l.strip() for l in out.splitlines() if l.strip()]
+        self._search_path = next((l[13:] for l in lines if l.startswith("search path: ")), "")
+        lines = [l for l in lines if not l.startswith("search path: ")]
         if not lines or not lines[-1].startswith("/"):
             home = next((l[len("no home: "):] for l in lines if l.startswith("no home: ")), "")
             if home:

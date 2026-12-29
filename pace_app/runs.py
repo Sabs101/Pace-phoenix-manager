@@ -7,20 +7,22 @@ also linked from pace_runs/, which is where the app looks for runs.
 """
 import datetime
 import hashlib
-import secrets
 import json
 import math
 import posixpath
 import re
+import secrets
 import shlex
+import stat
 import time
 from pathlib import Path
 
-from . import engine, scripts
+from . import engine, remote, scripts
 from .cluster import PaceError, exists, read_text, write_text
 
 HERE = Path(__file__).resolve().parent
 RUNS, SIMS = "pace_runs", "pace_sims"
+RUN_ID = r"[A-Za-z0-9_](?:[A-Za-z0-9_ .()+@=,-]*[A-Za-z0-9_.()+@=,-])?"      # a folder in pace_runs, however it got its name
 NODE_MEMORY_MB = 187_000        # 24 cores x 7,500 MB runs on a standard node; 24 x 12,000 does not fit
 MAX_CASES = 500
 DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
@@ -546,7 +548,7 @@ def _reserve_submission(sftp, cluster, request_id):
             raise
         try:
             run_id = read_text(sftp, f"{reservation}/run_id").strip()
-            if re.fullmatch(r"[A-Za-z0-9_.-]+", run_id) and run_id not in (".", ".."):
+            if re.fullmatch(RUN_ID, run_id) and run_id not in (".", ".."):
                 where = cluster.path(f"{RUNS}/{run_id}")
                 old = json.loads(read_text(sftp, f"{where}/run.json"))
                 if old.get("cases") and all(exists(sftp, f"{where}/case_{i}/.pace_last_job") and
@@ -567,6 +569,9 @@ def submit(cluster, spec, request_id=None):
     base = spec.get("folder") or RUNS
     q = shlex.quote
     with cluster.sftp() as sftp:
+        if not exists(sftp, cluster.path(spec["sim"])):          # before anything is made or submitted
+            raise PaceError(f"{posixpath.basename(spec['sim'])} isn't on PACE under that name any more",
+                            "It may have been renamed, moved or deleted. Go back to Simulation and choose it again.", code="missing")
         scene = None
         if spec["scene_macro"] and spec["kind"] in ("single", "sweep"):
             source = cluster.path("hardcopyPlots.java")
@@ -676,7 +681,7 @@ def _submit_lines(script, watcher, cases, array=""):
 
 
 def _manifest(cluster, run_id):
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", run_id) or run_id in (".", ".."):
+    if not re.fullmatch(RUN_ID, run_id) or run_id in (".", ".."):
         raise PaceError("That run doesn't exist", code="missing")
     folder = cluster.path(f"{RUNS}/{run_id}")
     with cluster.sftp() as sftp:
@@ -934,40 +939,88 @@ def restart(cluster, run_id, cases, changes=None, *, recover_missing=()):
         raise _control_error(err)
 
 
+def _case_folders(names):
+    return sorted(int(n[5:]) for n in names if re.fullmatch(r"case_\d+", n))
+
+
 def adopt(cluster, relative):
     """List a results folder made by the original app (or by hand) next to the new runs."""
     folder = cluster.path(relative)
     with cluster.sftp() as sftp:
         try:
+            folder = sftp.normalize(folder)                      # the folder itself, not a shortcut to it
             names = sftp.listdir(folder)
         except IOError as exc:
-            raise PaceError("That folder doesn't exist on PACE", code="missing") from exc
-        cases = sorted(int(n[5:]) for n in names if re.fullmatch(r"case_\d+", n))
+            raise PaceError("That folder doesn't exist on PACE", "It may have been renamed or moved. Choose it again from the list.", code="missing") from exc
+        cases = _case_folders(names)
+        if not cases and "Results" in names:                     # the original app kept its cases one level down
+            try:
+                inner = sftp.listdir(f"{folder}/Results")
+            except IOError:
+                inner = []
+            if _case_folders(inner):
+                folder, names, cases = f"{folder}/Results", inner, _case_folders(inner)
         if not cases:
             raise PaceError("There are no case folders in there", "Choose a results folder that contains case_0, case_1 and so on.")
-        if "run.json" not in names:
+        home = cluster.path(RUNS)
+        if not exists(sftp, home):
+            sftp.mkdir(home)
+        home = sftp.normalize(home)
+        if posixpath.dirname(folder) == home and "run.json" in names:
+            return posixpath.basename(folder)                    # it already lives there
+        usable = False
+        if "run.json" in names:
+            try:
+                usable = isinstance(json.loads(read_text(sftp, f"{folder}/run.json")), dict)
+            except ValueError:
+                sftp.rename(f"{folder}/run.json", f"{folder}/run.json.unreadable-{secrets.token_hex(3)}")
+        if not usable:
             rbv = "rbv_run.sbatch" in names
             write_text(sftp, f"{folder}/run.json", json.dumps({
-                "name": posixpath.basename(folder), "kind": "rbv" if rbv else "existing", "cases": cases, "created": time.time(),
+                "name": remote.shown_name(folder, sftp.normalize(cluster.path(""))), "kind": "rbv" if rbv else "existing", "cases": cases, "created": time.time(),
                 "script": "rbv_run.sbatch" if rbv else None, "watcher": "rbv_recovery.sbatch" if rbv else None, "spec": {}}, indent=1))
-        link = cluster.path(f"{RUNS}/" + engine.clean_folder_name(posixpath.basename(folder)))
-        if not exists(sftp, cluster.path(RUNS)):
-            sftp.mkdir(cluster.path(RUNS))
-        if not exists(sftp, link):
-            sftp.symlink(folder, link)
-    return posixpath.basename(link)
+        if posixpath.dirname(folder) == home:
+            return posixpath.basename(folder)
+        wanted = engine.clean_folder_name(remote.shown_name(folder, sftp.normalize(cluster.path(""))))
+        for a in sftp.listdir_attr(home):                        # already added, perhaps under an older name?
+            if stat.S_ISLNK(a.st_mode or 0):
+                try:
+                    if sftp.normalize(f"{home}/{a.filename}") == folder and exists(sftp, f"{home}/{a.filename}"):
+                        return a.filename
+                except IOError:
+                    pass
+                if a.filename == wanted and not exists(sftp, f"{home}/{wanted}"):
+                    sftp.remove(f"{home}/{wanted}")              # a shortcut to a folder that's gone
+        run_id = _free_name(sftp, home, wanted)
+        sftp.symlink(folder, f"{home}/{run_id}")
+    return run_id
 
 
 # ---------------------------------------------------------------- status
+def on_pace(cluster, args, failed, timeout=60, again=lambda data: False):
+    """Run remote.py on PACE and return its answer. Tries the quick shell first; if anything looks
+    wrong there, asks again in a full login shell and stops using the quick one."""
+    command = "python3 -c " + " ".join(shlex.quote(a) for a in [(HERE / "remote.py").read_text(encoding="utf-8")] + args)
+    data, err, quick = None, "", bool(cluster._search_path)
+    for attempt in ([True] if quick else []) + [False]:
+        out, err, status = cluster.run(command, timeout=timeout, quick=attempt)
+        try:
+            data = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            data = None
+        if data is not None and not status and not (attempt and again(data)):
+            return data
+        if attempt:
+            cluster._search_path = ""
+    if data is None:
+        raise PaceError(failed, "Try again in a minute.", detail=err[-400:])
+    return data
+
+
 def fetch(cluster, run_id=""):
     """Every run (or one), with a plain status for each case."""
-    code = (HERE / "remote.py").read_text(encoding="utf-8")
-    out, err, status = cluster.run("python3 -c " + shlex.quote(code) + " status " + shlex.quote(cluster.path(RUNS)) +
-                                   (" " + shlex.quote(run_id) if run_id else ""), timeout=90)
-    try:
-        data = json.loads(out.strip().splitlines()[-1])
-    except (ValueError, IndexError) as exc:
-        raise PaceError("Couldn't read your runs from PACE", "Try again in a minute.", detail=err[-400:]) from exc
+    args = ["status", cluster.path(RUNS)] + ([run_id] if run_id else [])
+    data = on_pace(cluster, args, "Couldn't read your runs from PACE", timeout=90, again=lambda d: d.get("queue_problem"))
     for run in data["runs"]:
         for case in run["cases"]:
             case.update(describe(case, run, data["now"], bool(data.get("queue_problem"))))

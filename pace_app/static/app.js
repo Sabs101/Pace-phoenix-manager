@@ -1,4 +1,4 @@
-import { api, clearFields, field, h, icon, isDark, markField, problemBox, repeat, setTheme, signedOut } from "./lib.js";
+import { api, clearFields, field, h, icon, isDark, markField, forgetAnswers, problemBox, repeat, setTheme, signedOut } from "./lib.js";
 import { newRunView } from "./new.js";
 import { filesView, presetsView, settingsView } from "./pages.js";
 import { pathLine } from "./plots.js";
@@ -45,6 +45,7 @@ function connectView(main, app) {
     try {
       await api("/connect", { username: username.value, password: password.value, ...extra }, { signal: attempt.signal });
       password.value = "";
+      forgetAnswers();
       app.message = null;
       await app.refresh();
     } catch (problem) {

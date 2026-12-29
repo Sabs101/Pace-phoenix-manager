@@ -2,6 +2,7 @@
 
 Screens live in static/. Everything they need comes from the /api addresses below.
 """
+import contextlib
 import functools
 import hashlib
 import json
@@ -217,6 +218,7 @@ def connect(app, s, request, body):
     s.logs.clear(), s.plots.clear(), s.trends.clear(), s.status.clear()
     if old:
         old.close()
+    threading.Thread(target=_warm_up, args=(cluster,), daemon=True).start()
     saved = app.settings()
     app.remember(username=username, host=cluster.host if not app.practice else saved.get("host", DEFAULT_HOST),
                  email=saved.get("email") or f"{username}@gatech.edu")
@@ -233,6 +235,15 @@ def disconnect(app, s, request, body):
             s.cluster.close()
         s.cluster = None
         s.logs.clear(), s.plots.clear(), s.trends.clear(), s.status.clear()
+
+
+def _warm_up(cluster):
+    """Open the first file channel while the page is still loading, so the first folder opens sooner."""
+    try:
+        with cluster.sftp() as sftp:
+            sftp.stat(cluster.scratch)
+    except Exception:
+        pass
 
 
 def save_settings(app, s, request, body):
@@ -265,11 +276,11 @@ def _status(s, run_id="", fresh=4.0):
 def list_runs(app, s, request, body):
     data = _status(s, fresh=0 if request.query_params.get("fresh") else 4.0)
     slim = [{k: v for k, v in r.items() if k not in ("cases", "spec", "script", "watcher")} for r in data["runs"]]
-    return {"runs": slim, "now": data["now"], "queue_problem": data["queue_problem"], "others": data.get("others", [])}
+    return {"runs": slim, "now": data["now"], "queue_problem": data["queue_problem"], "others": data.get("others", []), "lost": data.get("lost", [])}
 
 
 def _one(s, run_id):
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", run_id):
+    if not re.fullmatch(runs.RUN_ID, run_id):
         raise PaceError("That run doesn't exist", code="missing")
     found = _status(s, run_id)["runs"]
     if not found:
@@ -491,7 +502,7 @@ def stop_run(app, s, request, body):
 def restart_run(app, s, request, body):
     run_id = request.path_params["run"]
     # Fresh read, then the remote lock/queue guard in runs.restart checks again.
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", run_id) or run_id in (".", ".."):
+    if not re.fullmatch(runs.RUN_ID, run_id) or run_id in (".", ".."):
         raise PaceError("That run doesn't exist", code="missing")
     data = _status(s, run_id, fresh=0)
     if data.get("queue_problem"):
@@ -609,41 +620,41 @@ def results_csv(app, s, request, body):
 # ---------------------------------------------------------------- files on PACE
 def list_files(app, s, request, body):
     cluster = s.need()
-    relative = request.query_params.get("path", "")
+    relative = request.query_params.get("path", "").strip("/")
+    here = cluster.path(relative)
     with cluster.sftp() as sftp:
         try:
-            entries = sftp.listdir_attr(cluster.path(relative))
-        except IOError as exc:
-            raise PaceError("That folder doesn't exist any more", code="missing") from exc
-    items = [{"name": a.filename, "folder": stat.S_ISDIR(a.st_mode), "link": stat.S_ISLNK(a.st_mode),
-              "protected": not relative.strip("/") and a.filename in (runs.RUNS, runs.SIMS),
-              "size": a.st_size, "changed": a.st_mtime}
-             for a in entries if not a.filename.startswith(".")]
-    items.sort(key=lambda i: (not i["folder"], i["name"].lower()))
-    return {"path": relative.strip("/"), "full_path": cluster.path(relative), "items": items}
+            entries = sftp.listdir_attr(here)
+        except FileNotFoundError as exc:
+            raise PaceError("That folder doesn't exist any more", "It may have been renamed or moved.", code="missing") from exc
+        except PermissionError as exc:
+            raise PaceError("You don't have permission to open that folder", code="missing") from exc
+        items = []
+        for a in entries:
+            if a.filename.startswith("."):
+                continue
+            item = {"name": a.filename, "folder": stat.S_ISDIR(a.st_mode or 0), "link": stat.S_ISLNK(a.st_mode or 0),
+                    "protected": not relative and a.filename in (runs.RUNS, runs.SIMS), "size": a.st_size, "changed": a.st_mtime}
+            if item["link"]:                                     # where does it lead?
+                try:
+                    target = sftp.stat(f"{here}/{a.filename}")
+                    item.update(opens=stat.S_ISDIR(target.st_mode), size=target.st_size)
+                except IOError:
+                    item["broken"] = True
+            items.append(item)
+    items.sort(key=lambda i: (not (i["folder"] or i.get("opens")), i["name"].lower()))
+    names = {i["name"] for i in items}
+    return {"path": relative, "full_path": here, "items": items, "in_run": "run.json" in names or bool(re.search(r"(^|/)case_\d+(/|$)", relative))}
 
 
 def find_sims(app, s, request, body):
-    """.sim files worth starting a run from: uploads, and anything near the top of scratch."""
-    cluster, found = s.need(), []
-    with cluster.sftp() as sftp:
-        for folder, depth in ((runs.SIMS, 0), ("", 1)):
-            stack = [(folder, depth)]
-            while stack:
-                here, left = stack.pop()
-                try:
-                    entries = sftp.listdir_attr(cluster.path(here))
-                except IOError:
-                    continue
-                for a in entries:
-                    path = posixpath.join(here, a.filename)
-                    if stat.S_ISDIR(a.st_mode):
-                        if left and not a.filename.startswith(".") and a.filename not in (runs.RUNS, runs.SIMS) and len(stack) < 60:
-                            stack.append((path, left - 1))
-                    elif a.filename.lower().endswith(".sim") and not re.search(r"@|_checkpoint|_solved|^saving_", a.filename):
-                        found.append({"path": path, "name": a.filename, "size": a.st_size, "changed": a.st_mtime})
-    unique = {f["path"]: f for f in found}
-    return {"sims": sorted(unique.values(), key=lambda f: -f["changed"])[:200]}
+    cluster = s.need()
+    return runs.on_pace(cluster, ["sims", cluster.scratch], "Couldn't look for simulations on PACE")
+
+
+def find_results(app, s, request, body):
+    cluster = s.need()
+    return runs.on_pace(cluster, ["folders", cluster.scratch], "Couldn't look for results folders on PACE")
 
 
 def upload_target_exists(sftp, target):
@@ -768,40 +779,64 @@ def download(app, s, request, body):
                              headers={"Content-Length": str(size), "Content-Disposition": f'attachment; filename="{name}"'})
 
 
-def delete_file(app, s, request, body):
-    cluster = s.need()
-    relative = body.get("path")
+def _chosen_item(cluster, body, verb):
+    """(path within scratch, full path, kind) for one item picked on the PACE files page."""
+    relative, kind = body.get("path"), body.get("kind", "file")
     if not isinstance(relative, str) or not relative or relative.startswith("/") or "\\" in relative or any(p in ("", ".", "..") for p in relative.split("/")):
-        raise PaceError("That item can't be deleted here", code="bad_path")
-    path = cluster.path(relative)
-    kind = body.get("kind", "file")
+        raise PaceError(f"That item can't be {verb} here", code="bad_path")
     if kind not in ("file", "folder", "link"):
-        raise PaceError("Choose a file or folder to delete", code="bad_request")
-    if kind == "folder" and body.get("confirmed_path") != relative:
-        raise PaceError("Confirm the exact folder path before deleting its contents", code="confirm")
-    # A transfer can use a run shortcut rather than the physical folder.
-    # Conservatively wait for any active save on this account to finish.
+        raise PaceError("Choose a file or folder", code="bad_request")
+    return relative, cluster.path(relative), kind
+
+
+@contextlib.contextmanager
+def _no_saves(app, cluster):
+    """A save to the laptop can use a run shortcut rather than the physical folder, so wait for all of them."""
     with app.transfer_lock:
         if any(t.active and (t.cluster.host, t.cluster.username, t.cluster.port) ==
                (cluster.host, cluster.username, cluster.port)
                for session in app.sessions.values() for t in session.transfers.values()):
-            raise PaceError("A save to your laptop is in progress", "Wait for it to finish or stop the save before deleting.", code="busy")
-        source = (HERE / "remote.py").read_text(encoding="utf-8")
-        cmd = "python3 -c " + " ".join(shlex.quote(arg) for arg in (source, "delete", cluster.scratch, path, kind))
-        out, err, status = cluster.run(cmd, timeout=180)
-        try:
-            result = json.loads(out.strip().splitlines()[-1])
-        except (IndexError, ValueError):
-            raise PaceError("PACE didn't confirm the deletion", "Refresh the file list before retrying.", code="delete_failed") from None
-        if status or not result.get("deleted"):
-            raise PaceError(result.get("title", "PACE couldn't delete the item"), result.get("help", ""),
-                            code=result.get("code", "delete_failed"), detail=result.get("detail", ""))
+            raise PaceError("A save to your laptop is in progress", "Wait for it to finish or stop the save first.", code="busy")
+        yield
     for session in app.sessions.values():
         session.status.clear()
         session.logs.clear()
         session.plots.clear()
         session.trends.clear()
+
+
+def _change_item(cluster, args, done, failed):
+    # Never repeated: a lost answer may still mean the change was made.
+    source = (HERE / "remote.py").read_text(encoding="utf-8")
+    out, _, status = cluster.run("python3 -c " + " ".join(map(shlex.quote, [source] + args)), timeout=180)
+    try:
+        result = json.loads(out.strip().splitlines()[-1])
+    except (IndexError, ValueError):
+        raise PaceError("PACE didn't confirm the change", "Refresh the file list before retrying.", code="failed") from None
+    if status or not result.get(done):
+        raise PaceError(result.get("title", failed), result.get("help", ""), code=result.get("code", "failed"), detail=result.get("detail", ""))
     return result
+
+
+def delete_file(app, s, request, body):
+    cluster = s.need()
+    relative, path, kind = _chosen_item(cluster, body, "deleted")
+    if kind == "folder" and body.get("confirmed_path") != relative:
+        raise PaceError("Confirm the exact folder path before deleting its contents", code="confirm")
+    with _no_saves(app, cluster):
+        return _change_item(cluster, ["delete", cluster.scratch, path, kind], "deleted", "PACE couldn't delete the item")
+
+
+def rename_file(app, s, request, body):
+    cluster = s.need()
+    relative, path, kind = _chosen_item(cluster, body, "renamed")
+    name = str(body.get("name", "")).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_(][A-Za-z0-9_ .()+@=,-]{0,199}", name) or name.endswith("."):
+        raise PaceError("That name can't be used", "Start with a letter or number. Use letters, numbers, spaces, dots, dashes and underscores.", code="field")
+    if re.fullmatch(r"pace_runs/[^/]+", relative) and not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+        raise PaceError("Runs can't have spaces or symbols in their folder names", "Use letters, numbers, dots, dashes and underscores.", code="field")
+    with _no_saves(app, cluster):
+        return _change_item(cluster, ["rename", cluster.scratch, path, kind, name], "renamed", "PACE couldn't rename the item")
 
 
 # ---------------------------------------------------------------- saving to the laptop
@@ -1063,7 +1098,7 @@ def build(app):
         r("/runs/{run}/results.csv", results_csv), r("/runs/{run}/cases/{case:int}", get_case), r("/runs/{run}/cases/{case:int}/log", get_log), r("/runs/{run}/cases/{case:int}/plot", get_plot),
         r("/runs/{run}/save", save_options), r("/runs/{run}/save", save_run, "POST"),
         r("/choose-folder", choose_folder, "POST"), r("/transfers", list_transfers), r("/transfers/{id}", change_transfer, "POST"),
-        r("/files", list_files), r("/sims", find_sims), r("/upload", upload, "POST"), r("/download", download), r("/files/delete", delete_file, "POST"),
+        r("/files", list_files), r("/sims", find_sims), r("/results-folders", find_results), r("/files/rename", rename_file, "POST"), r("/upload", upload, "POST"), r("/download", download), r("/files/delete", delete_file, "POST"),
         r("/presets", list_presets), r("/presets", save_preset, "POST"),
         r("/presets/delete", delete_preset, "POST"), r("/presets/import-package", import_preset_package, "POST"),
         r("/presets/import-folder", import_preset_folder, "POST"), r("/presets/reread", reread_package, "POST"),

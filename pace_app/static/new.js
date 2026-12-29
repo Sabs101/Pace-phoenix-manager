@@ -1,4 +1,4 @@
-import { api, ask, clearFields, confirm, count, field, h, icon, markField, problemBox, size, when, working } from "./lib.js";
+import { api, ask, clearFields, confirm, count, field, h, icon, iconButton, markField, problemBox, size, when, working, quickly } from "./lib.js";
 import { pathLine } from "./plots.js";
 import { claim, mayStopUpload, onUpload, startUpload, stopUpload, upload, uploading, uploadText } from "./saves.js";
 
@@ -140,6 +140,15 @@ export const draftId = () => load()?.id;
 /** Start the next new run from these settings: a preset, or an earlier run. */
 export function useDraft(spec, from = "", { step = 0, all = false, advanced = false } = {}) { store({ id: crypto.randomUUID(), spec: { ...spec, rows: spec.planned?.length ? spec.planned : spec.rows || [], planned: [] }, step, from, all, advanced, prepared: true }); }
 
+/** Keep the draft pointing at its simulation after a rename in PACE files. */
+export function renamedOnPace(from, to) {
+  const draft = load(), fix = (p) => p === from ? to : p?.startsWith(from + "/") ? to + p.slice(from.length) : p;
+  if (!draft?.spec) return;
+  draft.spec.sim = fix(draft.spec.sim); draft.spec.folder = fix(draft.spec.folder);
+  if (draft.file?.path) { draft.file.path = fix(draft.file.path); draft.file.name = draft.file.path.split("/").pop(); }
+  store(draft);
+}
+
 export function newRunView(main, _, app) {
   const { defaults, email } = app.state, saved = load();
   const spec = { ...defaults, email, ...(saved?.spec || {}) };
@@ -244,7 +253,8 @@ export function newRunView(main, _, app) {
       const list = h("div", { class: "pick-list" }, h("p", { class: "quiet", style: "padding:12px 0" }, "Looking for files on PACE."));
       const search = h("input", { type: "search", placeholder: "Find by name", "aria-label": "Find a file on PACE", hidden: true });
       place.replaceChildren(drop, h("div", {}, h("h3", { style: "margin-bottom:10px" }, "Already on PACE"), search, list));
-      api("/sims").then(({ sims }) => {
+      quickly("/sims", ({ sims }) => {
+        if (file || !place.contains(list)) return;
         const fill = () => {
           const found = sims.filter((f) => f.path.toLowerCase().includes(search.value.toLowerCase()));
           list.replaceChildren(...(found.length ? found.map((f) => h("label", {}, h("input", { type: "radio", name: "sim", onchange: () => choose(f) }), h("span", {}, h("b", {}, f.name), h("small", { class: "quiet small" }, f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "Scratch folder")), h("span", { class: "quiet small" }, `${size(f.size)}, ${when(f.changed)}`)))
@@ -286,7 +296,7 @@ export function newRunView(main, _, app) {
     const tellWhere = () => { folderNote.textContent = `Pick a folder in your scratch folder, or type a new name. This run goes in ${where()}${spec.folder && spec.folder !== "pace_runs" ? ", and is listed under Your runs as well" : ""}.`; };
     name.addEventListener("input", tellWhere);
     tellWhere();
-    api("/files").then((d) => folders.replaceChildren(...d.items.filter((i) => i.folder && !["pace_sims", ".starhome"].includes(i.name) && !i.name.startsWith(".")).map((i) => h("option", { value: i.name })))).catch(() => {});
+    quickly("/files?path=", (d) => folders.replaceChildren(...d.items.filter((i) => i.folder && !["pace_sims", ".starhome"].includes(i.name) && !i.name.startsWith(".")).map((i) => h("option", { value: i.name })))).catch(() => {});
     return [heading("Which simulation?"), place, field("Name this run", name, "Something you'll recognize later. Its folder on PACE gets this name.", "name"), folderField, folders, end("Next", false)];
   }
 
@@ -335,7 +345,7 @@ export function newRunView(main, _, app) {
     const redraw = () => {
       const grid = h("table", { class: "cases", onpaste: (e) => { const t = e.clipboardData.getData("text"); if (/[\t\r\n,]/.test(t.trim())) { e.preventDefault(); paste(t); } } },
         h("thead", {}, h("tr", {}, h("th", { class: "n" }, "Case"), spec.columns.map((c, i) => h("th", {}, h("input", { value: c, "aria-label": `Parameter ${i + 1} name`, placeholder: "alpha", spellcheck: "false", style: `min-width:${Math.max(9, c.length + 4)}ch`, oninput: (e) => { spec.columns[i] = e.target.value; keep(); } }))), h("th", {}, h("button", { type: "button", onclick: () => { spec.columns.push(""); spec.rows.forEach((r) => r.push("")); keep(); redraw(); box.querySelectorAll("th input")[spec.columns.length - 1].focus(); } }, "Add a parameter")))),
-        h("tbody", {}, spec.rows.map((row, r) => h("tr", {}, h("td", { class: "n" }, r), spec.columns.map((c, i) => h("td", {}, h("input", { value: row[i] ?? "", inputmode: "decimal", "aria-label": `Case ${r}, ${c || "parameter " + (i + 1)}`, oninput: (e) => { row[i] = e.target.value; keep(); } }))), h("td", {}, h("button", { type: "button", "aria-label": `Remove case ${r}`, onclick: () => { spec.rows.splice(r, 1); keep(); summary(); redraw(); } }, "Remove"))))));
+        h("tbody", {}, spec.rows.map((row, r) => h("tr", {}, h("td", { class: "n" }, r), spec.columns.map((c, i) => h("td", {}, h("input", { value: row[i] ?? "", inputmode: "decimal", "aria-label": `Case ${r}, ${c || "parameter " + (i + 1)}`, oninput: (e) => { row[i] = e.target.value; keep(); } }))), h("td", {}, iconButton("bin", `Remove case ${r}`, () => { spec.rows.splice(r, 1); keep(); summary(); redraw(); }, true))))));
       const csv = h("input", { type: "file", accept: ".csv,text/csv", class: "sr", tabindex: "-1", onchange: async () => { try { if(csv.files[0]) paste(await csv.files[0].text()); } catch(error) { report(error); } finally { csv.value = ""; } } });
       box.replaceChildren(h("div", {}, h("h2", {}, "Cases"), h("p", { class: "quiet" }, "One row per case, one column per numeric global parameter. Use its exact .sim name and display units. Paste from a spreadsheet or build ranges.")), h("div", { class: "scroll", style: "max-height:420px;overflow:auto" }, grid), trouble,
         h("div", { class: "row" }, h("button", { type: "button", onclick: () => { if(spec.rows.length >= MAX_CASES) return report(new Error("The limit is 500 cases. Split the sweep into smaller runs.")); clear(); spec.rows.push([...(spec.rows.at(-1) || spec.columns.map(() => ""))]); keep(); summary(); redraw(); box.querySelector("tbody tr:last-child input")?.focus(); } }, "Add a case"), h("button", { class: "link", type: "button", onclick: ranges }, "Build from ranges"), h("button", { class: "link", type: "button", onclick: () => csv.click() }, "Open a CSV file"), csv, spec.columns.length > 1 && h("button", { class: "link", type: "button", onclick: () => { spec.columns.pop(); spec.rows.forEach((r) => r.length = spec.columns.length); keep(); redraw(); } }, "Remove last parameter")));
@@ -356,7 +366,7 @@ export function newRunView(main, _, app) {
     const box = h("div", { class: "stack", "data-field": "stages" }), redraw = () => box.replaceChildren(h("div", {}, h("h2", {}, "Stages"), h("p", { class: "quiet" }, "Each stage starts from the previous solution, using the same mesh. Change only parameters that do not require remeshing. Stage values override this parameter's case-table value during solving."),
       field("Staged parameter", text("stage_parameter", {placeholder:"Exact parameter name"}), "Exact global parameter name; enter values in its display units.", "stage_parameter"),
       tick("stage_switch_model", "Set SST Linear / QCR per stage", "Turn off to retain the constitutive model in the .sim. SST K-omega is required when enabled.", true)), h("div", { class: "scroll" }, h("table", { class: "cases", style: "width:auto" }, h("thead", {}, h("tr", {}, ["Stage", "Parameter value", "Iterations", ...(spec.stage_switch_model ? ["QCR"] : []), ""].map((t) => h("th", { style: "padding:8px 12px" }, t)))),
-      h("tbody", {}, spec.stages.map((row, r) => h("tr", {}, h("td", { class: "n" }, r + 1), [0, 1].map((i) => h("td", {}, h("input", { type: "number", step: i ? 1 : "any", min: i ? 1 : undefined, value: String(row[i] ?? ""), "aria-label": `Stage ${r + 1} ${i ? "iterations" : "parameter value"}`, oninput: (e) => { row[i] = e.target.value === "" ? null : Number(e.target.value); keep(); summary(); } }))), spec.stage_switch_model && h("td", { style: "padding:0 16px" }, h("input", { type: "checkbox", checked: row[2], "aria-label": `Stage ${r + 1} QCR`, onchange: (e) => { row[2] = e.target.checked; keep(); } })), h("td", {}, spec.stages.length > 1 && h("button", { type: "button", "aria-label": `Remove stage ${r + 1}`, onclick: () => { spec.stages.splice(r, 1); keep(); summary(); redraw(); } }, "Remove"))))))),
+      h("tbody", {}, spec.stages.map((row, r) => h("tr", {}, h("td", { class: "n" }, r + 1), [0, 1].map((i) => h("td", {}, h("input", { type: "number", step: i ? 1 : "any", min: i ? 1 : undefined, value: String(row[i] ?? ""), "aria-label": `Stage ${r + 1} ${i ? "iterations" : "parameter value"}`, oninput: (e) => { row[i] = e.target.value === "" ? null : Number(e.target.value); keep(); summary(); } }))), spec.stage_switch_model && h("td", { style: "padding:0 16px" }, h("input", { type: "checkbox", checked: row[2], "aria-label": `Stage ${r + 1} QCR`, onchange: (e) => { row[2] = e.target.checked; keep(); } })), h("td", {}, spec.stages.length > 1 && iconButton("bin", `Remove stage ${r + 1}`, () => { spec.stages.splice(r, 1); keep(); summary(); redraw(); }, true))))))),
       h("button", { type: "button", onclick: () => { if (spec.stages.length >= 500) return; const last = spec.stages.at(-1); spec.stages.push([last[0], last[1], last[2]]); keep(); summary(); redraw(); } }, "Add a stage"));
     redraw();
     return box;

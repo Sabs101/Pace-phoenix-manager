@@ -1,4 +1,4 @@
-import { announce, api, ask, confirm, copyButton, count, duration, field, h, markField, problemBox, repeat, size, when, working } from "./lib.js";
+import { announce, api, ask, confirm, copyButton, count, duration, field, h, markField, problemBox, repeat, size, when, working, quickly } from "./lib.js";
 import { useDraft } from "./new.js";
 import { livePlotPart, pathLine, plotViewer } from "./plots.js";
 import { saveDialog } from "./saves.js";
@@ -36,9 +36,9 @@ const seen = {
 const narrow = () => matchMedia("(max-width: 860px)").matches;
 
 export function runsView(main, [runId, caseId], app) {
-  const list = h("ul", {}), listNote = h("div", {}), others = h("div", { class: "others" }), detail = h("section", { class: "run", "aria-label": "Open run" });
-  const addLink = h("p", { style: "margin-top:20px" }, h("button", { class: "link", type: "button", onclick: () => addOld(app) }, "Add a results folder from PACE"));
-  const aside = h("aside", {}, h("h1", {}, "Your runs"), list, listNote, others, addLink);
+  const list = h("ul", {}), listNote = h("div", {}), others = h("div", { class: "others" }), missing = h("div", { class: "others" }), detail = h("section", { class: "run", "aria-label": "Open run" });
+  const addLink = h("p", { style: "margin-top:20px" }, h("button", { class: "link", type: "button", onclick: () => addOld() }, "Add a results folder from PACE"));
+  const aside = h("aside", {}, h("h1", {}, "Your runs"), list, listNote, missing, others, addLink);
   main.append(h("div", { class: "runs" + (runId ? " open" : "") }, aside, detail));
   const stops = [], rows = {};
   let first = true, left = false;
@@ -54,9 +54,10 @@ export function runsView(main, [runId, caseId], app) {
     if (left) return;
     listNote.replaceChildren(data.queue_problem ? h("p", { class: "quiet small", style: "margin-top:14px" }, "PACE's queue isn't answering, so some statuses may be out of date.") : "");
     otherJobs(others, data.others || []);
+    lostRuns(missing, data.lost || [], () => loadList(true));
     if (!data.runs.length) {
       list.replaceChildren();
-      detail.replaceChildren(empty(), others);
+      detail.replaceChildren(empty(), missing, others);
       main.querySelector(".runs").classList.add("open", "none");
       aside.hidden = true;
       return;
@@ -64,7 +65,7 @@ export function runsView(main, [runId, caseId], app) {
     if (aside.hidden) {
       aside.hidden = false;
       main.querySelector(".runs").classList.remove("none");
-      aside.append(others);
+      aside.append(missing, others);
       list.dataset.key = "";
       if (!runId && !narrow()) { location.replace(`#/runs/${data.runs[0].id}`); return; }
       if (!runId) {
@@ -104,7 +105,7 @@ const meter = (progress, state) => h("div", { class: "meter" + (["failed", "stop
 
 const empty = () => h("div", { class: "empty" }, h("h1", {}, "No runs yet"),
   h("p", {}, "Start with a STAR-CCM+ .sim file from your laptop. It goes to the supercomputer, gets meshed and solved, and is then ready to save back here."),
-  h("div", { class: "row" }, h("a", { class: "button primary", href: "#/new" }, "Start your first run"), h("a", { href: "#/presets" }, "See the team presets")));
+  h("div", { class: "row" }, h("a", { class: "button primary", href: "#/new" }, "Start your first run"), h("a", { href: "#/presets" }, "See the team presets"), h("button", { class: "link", type: "button", onclick: () => addOld() }, "Add a results folder from PACE")));
 
 /** Jobs in PACE's queue that no run here belongs to, such as ones from the original app. */
 function otherJobs(box, groups) {
@@ -200,7 +201,7 @@ function openRun(root, runId, caseId, app, changed) {
     const stopChoice = stopTarget(run, c), again = (c ? [c] : run.cases).filter(x => canRestart(run,x)).map(x => x.case);
     return h("header", { class: "run-head" },
       h("div", {}, h(c && many ? "p" : "h1", c && many ? { class: "title" } : { class: "title", tabindex: "-1", "data-key": "title" }, run.name), c && many && h("h1", { tabindex: "-1", "data-key": "title", style: "margin-top:10px;font-size:22px;letter-spacing:-.012em" }, caseName(run, c.case)), h("p", {}, home(c) === 1 ? savedSentence(c) : sentence(run, c, bytes)),
-        run.where && h("p", { class: "where small" }, "On PACE in ", h("code", {}, run.where + (c && many ? `/case_${c.case}` : "")), " ", copyButton(run.full_path + (c && many ? `/case_${c.case}` : ""), "the full path on PACE", "Copy path"))),
+        run.where && h("p", { class: "where small" }, "On PACE in ", h("code", {}, run.where + (c && many ? `/case_${c.case}` : "")), " ", copyButton(run.full_path + (c && many ? `/case_${c.case}` : ""), "the full path on PACE"))),
       h("button", { class: ready.length && home(c) !== 1 ? "home" : "", type: "button", "data-key": "save", onclick: () => saveDialog(run, c ? [c.case] : run.cases.map((x) => x.case)) }, "Save to my laptop"),
       h("div", { class: "run-tools", style: "flex-basis:100%" },
         again.length > 0 && run.script && !["file", "settings"].includes(loadedCase?.failure?.fix) && h("button", { class: "link", type: "button", "data-key": "again", onclick: () => startAgain(run, again) }, again.length > 1 ? `Start ${again.length} cases again` : "Start again"),
@@ -408,12 +409,30 @@ function caseTable(run) {
         cell(c.results.length ? size(c.results.reduce((n, f) => n + f.size, 0)) : "", {class:"num"}))))));
 }
 
-async function addOld(app) {
+async function addOld() {
   const id = await ask("Add a results folder from PACE", (close) => {
     const pick = h("select", {}), trouble = h("div", {}), button = h("button", { class: "primary", type: "button", disabled: true }, "Add this folder");
-    api("/files").then((d) => { const f = d.items.filter((i) => i.folder && !["pace_runs", "pace_sims"].includes(i.name)); pick.replaceChildren(...f.map((i) => h("option", { value: i.name }, `${i.name}, ${when(i.changed)}`))); button.disabled = !f.length; }).catch((p) => trouble.replaceChildren(problemBox(p)));
+    const note = h("p", { class: "quiet small", role: "status" }, "Looking for results folders on PACE.");
+    quickly("/results-folders", ({ folders }) => {
+      const kept = pick.value, fresh = folders.filter((f) => !f.added), old = folders.filter((f) => f.added);
+      const option = (f) => h("option", { value: f.path, disabled: f.added }, `${f.path}, ${f.cases === 1 ? "1 case" : f.cases + " cases"}, ${when(f.changed)}`);
+      pick.replaceChildren(...fresh.map(option), ...(old.length ? [h("optgroup", { label: "Already in your runs" }, old.map(option))] : []));
+      if (fresh.length) pick.value = fresh.some((f) => f.path === kept) ? kept : fresh[0].path; else pick.selectedIndex = -1;
+      button.disabled = !fresh.length;
+      note.textContent = fresh.length ? "Only folders with case folders inside are listed. For one that's deeper down, open it under PACE files." : old.length ? "Every results folder is already in your runs." : "No results folders found. If yours is deeper down, open it under PACE files and add it there.";
+    }).catch((p) => { note.textContent = ""; trouble.replaceChildren(problemBox(p)); });
     button.addEventListener("click", async () => { const r = await working(button, trouble, () => api("/adopt", { folder: pick.value })); if (r) close(r.run); });
-    return [h("p", {}, "Choose a results folder on PACE, one with case_0, case_1 and so on inside. Nothing in it is moved or changed."), field("Folder", pick), trouble, h("div", { class: "row" }, button, h("button", { type: "button", onclick: () => close() }, "Cancel"))];
+    return [h("p", {}, "Choose a results folder on PACE, one with case_0, case_1 and so on inside. Nothing in it is moved or changed."), field("Folder", pick), note, trouble, h("div", { class: "row" }, button, h("button", { type: "button", onclick: () => close() }, "Cancel"))];
   });
   if (id) location.hash = `#/runs/${id}`;
+}
+
+/** Runs whose folder isn't where it was, and couldn't be found again. */
+function lostRuns(box, lost, reload) {
+  const key = JSON.stringify(lost);
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  const trouble = h("div", {});
+  box.replaceChildren(...(lost.length ? [h("h2", {}, "Folder not found"), h("p", { class: "quiet small" }, "These were moved or deleted on PACE. If you moved one, add it again from its new place."),
+    h("ul", {}, lost.map((r) => h("li", {}, h("code", {}, r.was), h("button", { class: "link", type: "button", "aria-label": `Take ${r.was} off the list`, onclick: async (e) => { if (await working(e.currentTarget, trouble, () => api("/files/delete", { path: `pace_runs/${r.id}`, kind: "link" }))) reload(); } }, "Take it off the list")))), trouble] : []));
 }

@@ -96,6 +96,19 @@ class Status(unittest.TestCase):
         self.assertEqual(case["invalid"], ["CL"])
         self.assertIn("invalid", runs.describe(case, {}, time.time())["label"])
 
+    def test_slurm_history_is_found_after_the_folder_is_renamed(self):
+        d = self.d / "pace_runs" / "new"
+        (d / "case_0").mkdir(parents=True)
+        (d / "run.json").write_text(json.dumps({"name": "old", "kind": "single", "cases": [0], "spec": SPEC, "folder": "pace_runs/old"}))
+        (d / "case_0" / ".pace_last_job").write_text("77_0")
+        said = []
+        history = f"77_0|pace|TIMEOUT|08:00:00|{self.d}/pace_runs/old"
+        with mock.patch.object(remote, "command", lambda a: (history if a[0] == "sacct" else "", "")), mock.patch.object(remote, "print", said.append, create=True):
+            remote.status(str(self.d / "pace_runs"))
+        run = json.loads(said[0])["runs"][0]
+        self.assertEqual((run["name"], run["cases"][0]["job"]["state"]), ("new", "TIMEOUT"))
+        self.assertFalse(run["cases"][0]["submission_pending"])
+
     def test_finished_runs_never_ask_the_accounting_database(self):
         root = self.d / "pace_runs"
         for name, done in (("a", True), ("b", False)):
@@ -349,6 +362,13 @@ class Connection(unittest.TestCase):
         for size in (0, 5, 300_000):                              # nothing may be lost when output and exit arrive together
             for _ in range(8):
                 self.assertEqual(len(c.run(f"head -c {size} /dev/zero | tr '\\0' x")[0]), size)
+        # The quick shell answers like the login shell, and steps aside for good if it can't find something.
+        with mock.patch.dict(os.environ, {"USER": "me"}):
+            (Path(d) / "pace_runs").mkdir()
+            for search_path, after in ((os.environ["PATH"], os.environ["PATH"]), ("/nowhere", "")):
+                c._search_path = search_path
+                self.assertEqual(runs.on_pace(c, ["folders", d], "failed"), {"folders": []})
+                self.assertEqual(c._search_path, after)
         (Path(d) / "f").write_text("hello")
         for _ in range(5):
             with c.sftp() as s:
@@ -391,6 +411,99 @@ class Practice(unittest.TestCase):
 
     def csv(self, run):
         return server.results_csv(self.app, self.s, self.request({"run": run}), None).body.decode()
+
+    def folder(self, name, manifest=None):
+        d = Path(self.s.cluster.scratch) / name
+        (d / "case_0").mkdir(parents=True); (d / "case_1").mkdir()
+        if manifest:
+            (d / "run.json").write_text(json.dumps(manifest))
+        return d
+
+    def listed(self):
+        data = runs.fetch(self.s.cluster)
+        return {r["id"]: (r["name"], r["where"]) for r in data["runs"]}, data["lost"]
+
+    def rename(self, path, name, kind="folder"):
+        return server.rename_file(self.app, self.s, None, {"path": path, "kind": kind, "name": name})
+
+    def test_a_folder_renamed_outside_the_app_stays_listed(self):
+        d, c = self.folder("RBV"), self.s.cluster
+        before = self.listed()[0]
+        self.assertEqual(runs.adopt(c, "RBV"), "RBV")
+        d = d.rename(d.with_name("RBV Landing"))
+        found, lost = self.listed()
+        self.assertEqual(found["RBV"], ("RBV Landing", "RBV Landing"))
+        self.assertEqual(lost, [])
+        self.assertEqual(runs.adopt(c, "RBV Landing"), "RBV")                # one entry, not two
+        self.assertEqual(len(self.listed()[0]), len(before) + 1)
+        # Another folder now takes the old name: it must not open the first one's results.
+        self.folder("RBV")
+        self.assertEqual(runs.adopt(c, "RBV"), "RBV_2")
+        self.assertEqual(self.listed()[0]["RBV_2"], ("RBV", "RBV"))
+
+    def test_adding_a_folder_whose_old_shortcut_is_dead(self):
+        d, c = self.folder("RBVcruise"), self.s.cluster
+        runs.adopt(c, "RBVcruise")
+        (d / "run.json").unlink(); d = d.rename(d.with_name("moved"))
+        self.assertEqual([x["id"] for x in self.listed()[1]], ["RBVcruise"])
+        self.folder("RBVcruise")
+        self.assertEqual(runs.adopt(c, "RBVcruise"), "RBVcruise")            # used to fail
+        self.assertEqual(self.listed()[1], [])
+        d.rename(d.with_name("RBV cruise 2"))
+        self.assertEqual(runs.adopt(c, "RBV cruise 2"), "RBV_cruise_2")
+
+    def test_cases_kept_in_a_results_folder(self):
+        c, scratch = self.s.cluster, Path(self.s.cluster.scratch)
+        self.folder("RBVcruise/Results")
+        self.assertEqual(runs.adopt(c, "RBVcruise"), "RBVcruise")            # used to say there were no case folders
+        (scratch / "RBVcruise").rename(scratch / "RBV cruise")
+        self.assertEqual(self.listed()[0]["RBVcruise"], ("RBV cruise", "RBV cruise/Results"))
+        self.assertEqual(runs.adopt(c, "RBV cruise"), "RBVcruise")
+        self.folder("Results")                                               # at the top of scratch it's just a name
+        self.assertEqual(runs.adopt(c, "Results"), "Results")
+        self.assertEqual(self.listed()[0]["Results"][0], "Results")
+
+    def test_rename(self):
+        c, scratch = self.s.cluster, Path(self.s.cluster.scratch)
+        self.folder("sets/wing"); runs.adopt(c, "sets/wing")
+        self.rename("sets", "old sets")                                      # a parent of a listed run
+        self.assertEqual(self.listed()[0]["wing"], ("wing", "old sets/wing"))
+        self.rename("old sets/wing", "wing-b")
+        self.assertEqual(self.listed()[0]["wing"], ("wing-b", "old sets/wing-b"))
+        (scratch / "a.sim").write_text("x"); (scratch / "b.sim").write_text("y")
+        self.rename("a.sim", "c.sim", "file")
+        self.assertEqual((scratch / "c.sim").read_text(), "x")
+        for path, name, kind in (("c.sim", "b.sim", "file"), ("c.sim", "../x", "file"), ("c.sim", "", "file"), ("c.sim", ".hidden", "file"),
+                                 ("pace_runs", "x", "folder"), ("old sets/wing-b/case_0", "case_9", "folder"),
+                                 ("old sets/wing-b/run.json", "x", "file"), ("gone", "x", "file"), ("../practice", "x", "folder")):
+            with self.assertRaises(PaceError, msg=(path, name)):
+                self.rename(path, name, kind)
+        self.assertEqual((scratch / "b.sim").read_text(), "y")
+
+    def test_a_run_in_use_keeps_its_name_and_a_finished_one_can_change(self):
+        run = runs.submit(self.s.cluster, read(name="busy"))
+        with self.assertRaises(PaceError) as e:
+            self.rename(f"pace_runs/{run}", "other")
+        self.assertEqual(e.exception.code, "busy")
+        run = self.finish(name="done")
+        self.rename(f"pace_runs/{run}", "done-again")
+        found = self.listed()[0]
+        self.assertEqual(found["done-again"][0], "done-again"); self.assertNotIn(run, found)
+        with self.assertRaises(PaceError):
+            self.rename("pace_runs/done-again", "with space")
+
+    def test_results_folders_and_missing_simulation(self):
+        self.folder("one"); self.folder("deep/two"); (Path(self.s.cluster.scratch) / "empty").mkdir()
+        runs.adopt(self.s.cluster, "one")
+        found = {f["path"]: (f["cases"], f["added"]) for f in server.find_results(self.app, self.s, None, None)["folders"]}
+        self.assertEqual(found, {"one": (2, True), "deep/two": (2, False)})
+        (Path(self.s.cluster.scratch) / "one" / "run.json").unlink()          # copied back without the app's own file
+        self.assertFalse(any(f["added"] for f in server.find_results(self.app, self.s, None, None)["folders"]))
+        self.assertEqual(runs.adopt(self.s.cluster, "one"), "one")
+        self.assertIn("one", self.listed()[0])
+        with self.assertRaises(PaceError) as e:
+            runs.submit(self.s.cluster, read(name="x", sim="gone.sim"))
+        self.assertIn("gone.sim", e.exception.title)
 
     def test_kinds(self):
         rbv = dict(kind="rbv", columns=["alpha"], rows=[["0"]], stages=[[10, 300, False], [15, 400, False]])

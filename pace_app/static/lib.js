@@ -25,6 +25,10 @@ const SHAPES = {
   warn: "M12 3.5L22 20.5H2zM12 10v5M12 17.6v.4",
   stop: "M5 5l14 14M19 5L5 19",
   wait: "M12 3a9 9 0 1 0 9 9M12 7v5l3.5 2",
+  copy: "M9 9h11v11H9zM15 9V4H4v11h5",
+  pen: "M4 20l1-4.5L16.5 4l3.5 3.5L8.5 19zM14 6.5l3.5 3.5",
+  bin: "M4 6.5h16M9 6.5V4h6v2.5M6 6.5L7 20h10l1-13.5M10 10.5v6M14 10.5v6",
+  save: "M12 4v11M7 10.5l5 5l5-5M4 20h16",
   moon: "M20 14.6A8.2 8.2 0 1 1 9.4 4a6.6 6.6 0 0 0 10.6 10.6z",
   sun: "M12 7.6a4.4 4.4 0 1 0 0 8.8a4.4 4.4 0 1 0 0-8.8M12 1.8v2.6M12 19.6v2.6M1.8 12h2.6M19.6 12h2.6M4.8 4.8l1.8 1.8M17.4 17.4l1.8 1.8M4.8 19.2l1.8-1.8M17.4 6.6l1.8-1.8",
 };
@@ -56,6 +60,21 @@ export async function api(path, body, options = {}) {
   return data;
 }
 
+/** Show the last answer at once, then the current one when PACE replies. For lists that are slow to fetch. */
+const answers = new Map();
+export const forgetAnswers = () => answers.clear();
+export async function quickly(path, show) {
+  const before = answers.get(path);
+  await null;                                                    // let the page finish building first
+  if (before) show(JSON.parse(before));
+  let data;
+  try { data = await api(path); } catch (problem) { answers.delete(path); throw problem; }
+  const now = JSON.stringify(data);
+  answers.delete(path); answers.set(path, now);
+  if (answers.size > 60) answers.delete(answers.keys().next().value);
+  if (now !== before) show(data);
+}
+
 export const announce = (text) => { document.getElementById("announce").textContent = text; };
 
 /** "system" follows the computer's light or dark setting; "light" and "dark" stay put. Kept in the app's settings. */
@@ -69,15 +88,18 @@ export function setTheme(choice) {
 }
 
 /** A button that copies text, then says so for a moment. what names it for screen readers. */
-export function copyButton(text, what, label = "Copy") {
-  const button = h("button", { class: "link copy", type: "button", "aria-label": `Copy ${what}`, onclick: async () => {
+/** A small button that shows only an icon. The words appear on hover and are read by screen readers. */
+export const iconButton = (name, what, onclick, danger = false) => h("button", { class: "tool" + (danger ? " danger" : ""), type: "button", title: what, "aria-label": what, onclick }, icon(name));
+
+export function copyButton(text, what) {
+  const button = iconButton("copy", `Copy ${what}`, async () => {
     try { await navigator.clipboard.writeText(text); } catch {
       const area = h("textarea", { style: "position:fixed;opacity:0" }, text);
       document.body.append(area); area.select(); document.execCommand("copy"); area.remove();
     }
-    button.textContent = "Copied"; announce(`Copied ${what}`);
-    clearTimeout(button.reset); button.reset = setTimeout(() => { button.textContent = label; }, 1600);
-  } }, label);
+    button.replaceChildren(icon("ok")); button.title = "Copied"; announce(`Copied ${what}`);
+    clearTimeout(button.reset); button.reset = setTimeout(() => { button.replaceChildren(icon("copy")); button.title = `Copy ${what}`; }, 1600);
+  });
   return button;
 }
 

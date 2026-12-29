@@ -1,5 +1,5 @@
-import { announce, api, ask, confirm, copyButton, field, h, markField, Problem, problemBox, setTheme, size, themeChoice, when, working } from "./lib.js";
-import { useDraft } from "./new.js";
+import { announce, api, ask, confirm, copyButton, field, h, icon, iconButton, markField, Problem, problemBox, quickly, setTheme, size, themeChoice, when, working } from "./lib.js";
+import { renamedOnPace, useDraft } from "./new.js";
 import { guarded, mayLeave, stopUpload } from "./saves.js";
 
 // The smaller pages: files on PACE, team presets and settings.
@@ -21,16 +21,40 @@ export function filesView(main, parts) {
     await load();
   })).finally(() => { add.textContent = "Upload files here"; input.value = ""; });
 
+  let turn = 0;
   async function load() {
-    let data;
-    try { data = await api(`/files?path=${encodeURIComponent(path)}`); } catch (problem) { body.replaceChildren(problemBox(problem, h("a", { class: "button", href: "#/files" }, "Back to the scratch folder"))); return; }
-    copyPath.replaceChildren(copyButton(data.full_path, "this folder's full path on PACE", "Copy this folder's path"));
+    const mine = ++turn;
+    try { await quickly(`/files?path=${encodeURIComponent(path)}`, (data) => { if (mine === turn) draw(data); }); } catch (problem) { if (mine === turn) body.replaceChildren(problemBox(problem, h("a", { class: "button", href: "#/files" }, "Back to the scratch folder"))); }
+  }
+  function draw(data) {
+    copyPath.replaceChildren(copyButton(data.full_path, "this folder's full path on PACE"));
     const cases = data.items.some((i) => i.folder && /^case_\d+$/.test(i.name)) && path && !path.startsWith("pace_runs");
     body.replaceChildren(...[cases && h("div", { class: "notice calm" }, h("h3", {}, "This looks like a results folder"), h("p", {}, "Add it to your runs to see its plots, logs and results."), h("div", { class: "row" }, h("button", { type: "button", onclick: (e) => working(e.currentTarget, trouble, async () => { location.hash = "#/runs/" + (await api("/adopt", { folder: path })).run; }) }, "Add to my runs"))),
       data.items.length ? h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", { class: "num" }, "Size"), h("th", {}, "Changed"), h("th", {}, h("span", { class: "sr" }, "Actions")))),
-        h("tbody", {}, data.items.map((i) => { const full = (path ? path + "/" : "") + i.name; return h("tr", {}, h("td", { style: "overflow-wrap:anywhere" }, i.folder ? h("a", { href: to(full) }, i.name + "/") : i.name + (i.link ? " (link)" : "")), h("td", { class: "num" }, i.folder ? "" : size(i.size)), h("td", {}, when(i.changed)),
-          h("td", {}, h("div", { class: "row", style: "justify-content:flex-end;flex-wrap:nowrap" }, copyButton(i.name, `the name ${i.name}`, "Copy name"), !i.folder && !i.link && /\.sim$/i.test(i.name) && h("button", { class: "link", type: "button", onclick: () => { useDraft({ sim: full }); location.hash = "#/new"; } }, "Use in a new run"),
-            !i.folder && !i.link && h("a", { href: `/api/download?path=${encodeURIComponent(full)}`, download: i.name, style: "font-size:15px" }, "Download"), !i.protected && h("button", { class: "link danger", type: "button", "aria-label": `Delete ${i.name}`, onclick: (e) => remove(full, i, e.currentTarget) }, i.folder ? "Delete folder" : i.link ? "Delete link" : "Delete")))); })))) : h("p", { class: "quiet" }, "This folder is empty.")].filter(Boolean));
+        h("tbody", {}, data.items.map((i) => { const full = (path ? path + "/" : "") + i.name; return h("tr", {}, h("td", { style: "overflow-wrap:anywhere" }, i.folder || i.opens ? [h("a", { href: to(full) }, i.name + "/"), i.link && " (link)"] : i.name + (i.broken ? " (link to something that's gone)" : i.link ? " (link)" : "")), h("td", { class: "num" }, i.folder || i.opens || i.broken ? "" : size(i.size)), h("td", {}, when(i.changed)),
+          h("td", {}, h("div", { class: "tools" }, !i.folder && !i.link && /\.sim$/i.test(i.name) && h("button", { class: "link", type: "button", onclick: () => { useDraft({ sim: full }); location.hash = "#/new"; } }, "Use in a new run"),
+            !i.folder && !i.link && h("a", { class: "tool", href: `/api/download?path=${encodeURIComponent(full)}`, download: i.name, title: `Download ${i.name}`, "aria-label": `Download ${i.name}` }, icon("save")),
+            copyButton(i.name, `the name ${i.name}`), !data.in_run && (i.protected ? h("span", { class: "tool" }) : iconButton("pen", `Rename ${i.name}`, () => rename(full, i))),
+            i.protected ? h("span", { class: "tool" }) : iconButton("bin", `Delete ${i.name}`, (e) => remove(full, i, e.currentTarget), true)))); })))) : h("p", { class: "quiet" }, "This folder is empty.")].filter(Boolean));
+  }
+  async function rename(full, item) {
+    const name = await ask(`Rename ${item.name}`, (close) => {
+      const input = h("input", { value: item.name, spellcheck: "false", autocapitalize: "none", autocomplete: "off", maxlength: 200 }), trouble = h("div", {});
+      const go = h("button", { class: "primary" }, "Rename");
+      const end = item.folder || item.opens ? item.name.length : item.name.lastIndexOf(".") > 0 ? item.name.lastIndexOf(".") : item.name.length;
+      setTimeout(() => { input.focus(); input.setSelectionRange(0, end); });
+      return h("form", { class: "stack", onsubmit: async (e) => {
+        e.preventDefault();
+        const wanted = input.value.trim();
+        if (wanted === item.name) return close();
+        const done = await working(go, trouble, () => api("/files/rename", { path: full, kind: item.folder ? "folder" : item.link ? "link" : "file", name: wanted }));
+        if (done) close(done.name);
+      } }, field("New name", input), item.folder && h("p", { class: "quiet small" }, "Runs inside it stay in Your runs."), trouble, h("div", { class: "row" }, go, h("button", { type: "button", onclick: () => close() }, "Cancel")));
+    });
+    if (!name) return;
+    renamedOnPace(full, (path ? path + "/" : "") + name);
+    announce(`Renamed to ${name}`);
+    await load();
   }
   async function remove(full, item, button) {
     const kind = item.folder ? "folder" : item.link ? "link" : "file";
@@ -82,7 +106,7 @@ export function presetsView(main) {
           p.spec.kind === "scripts" && h("small", { class: "quiet", style: "display:block" }, "Runs as written"),
           p.spec.kind !== "scripts" && !p.spec.custom_macros?.length && Object.keys(p.spec.custom_scripts || {}).length > 0 && h("small", { class: "quiet", style: "display:block" }, `${Object.keys(p.spec.custom_scripts).length} attached script file(s)`)),
           h("td", {}, p.description), h("td", {}, h("div", { class: "preset-actions" },
-            !p.protected && h("button", { class: "link danger", type: "button", "aria-label": `Remove ${p.name}`, onclick: (e) => remove(p, e.currentTarget) }, "Remove"),
+            !p.protected && iconButton("bin", `Remove ${p.name}`, (e) => remove(p, e.currentTarget), true),
             h("button", { type: "button", "aria-label": `Use ${p.name}`, onclick: () => { useDraft(p.spec, p.name); location.hash = "#/new"; } }, "Use")))))))));
     } catch (problem) { if (!left) body.replaceChildren(problemBox(problem)); }
   }
